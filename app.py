@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("FLEET_DB", ROOT / "data" / "fleet.db"))
-HOST = os.environ.get("HOST", "127.0.0.1")
+HOST = os.environ.get("HOST") or ("0.0.0.0" if "PORT" in os.environ else "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8765"))
 MONEY = Decimal("0.01")
 
