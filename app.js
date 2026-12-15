@@ -17,7 +17,7 @@ const labels = {
   payments: "الدفعات", diesel: "السولار", repairs: "التصليحات",
   expenses: "مصاريف أخرى", checks: "الشيكات",
   external_drivers: "السائقون الخارجيون", driver_payments: "دفعات السائقين",
-  truck_usage_report: "تقرير الشاحنات",
+  truck_usage_report: "تقرير الشاحنات", regions: "المناطق",
 };
 const today = new Date();
 const isoToday = localDate(today);
@@ -210,17 +210,24 @@ async function renderInvoices() {
 }
 
 async function renderInvoiceForm() {
-  const [customers, trucks, invoices] = await Promise.all([
+  const [customers, trucks, invoices, regions, registeredDrivers] = await Promise.all([
     records("customers"),
     records("trucks"),
     records("invoices"),
+    records("regions"),
+    records("external_drivers"),
   ]);
   const customerNames = customers.map(row => row.name);
   const truckNames = trucks.map(row => row.name);
-  const externalDrivers = [...new Set(invoices
-    .filter(row => row.external_driver_enabled === "yes" && row.external_driver)
-    .map(row => row.external_driver))];
-  const isEditing = Boolean(new URLSearchParams(location.hash.split("?")[1] || "").get("id"));
+  const externalDriverNames = registeredDrivers.map(row => row.name);
+  const editId = new URLSearchParams(location.hash.split("?")[1] || "").get("id");
+  const editingInvoice = invoices.find(row => String(row.id) === editId);
+  const regionNames = [...new Set([
+    ...regions.map(row => row.name),
+    editingInvoice?.origin,
+    editingInvoice?.destination,
+  ].filter(Boolean))];
+  const isEditing = Boolean(editId);
   return `${pageHeading(isEditing ? "تعديل الفاتورة" : "إنشاء فاتورة جديدة", "أدخل تفاصيل الرحلة، وستُحسب القيمة تلقائياً.", "")}
     <div class="invoice-layout">
       <form class="card form-card" id="invoice-form">
@@ -230,8 +237,8 @@ async function renderInvoiceForm() {
             ${formField("date", "تاريخ الفاتورة", "date", { value: isoToday, required: true })}
             ${formField("truck", "الشاحنة", "select", { values: truckNames })}
             ${formField("invoice_no", "رقم الفاتورة", "text", { placeholder: "يُنشأ تلقائياً إذا تركته فارغاً" })}
-            ${formField("origin", "من وين", "text", { placeholder: "مثال: نابلس" })}
-            ${formField("destination", "لوين", "text", { placeholder: "مثال: رام الله" })}
+            ${formField("origin", "من وين", "select", { values: regionNames, emptyLabel: regionNames.length ? "اختر منطقة الانطلاق" : "أضف المناطق من شاشة الزبائن" })}
+            ${formField("destination", "لوين", "select", { values: regionNames, emptyLabel: regionNames.length ? "اختر منطقة الوصول" : "أضف المناطق من شاشة الزبائن" })}
             ${formField("cargo", "نوع البضاعة", "text", { placeholder: "مثال: مواد بناء" })}
             <label class="option-toggle field-wide"><input id="container-enabled" type="checkbox" name="container_enabled" value="yes" data-toggle-panel="container-panel"><span>النقلة حاوية (كونتينر)</span></label>
             <div class="conditional-panel field-wide form-grid" id="container-panel" hidden>
@@ -241,10 +248,10 @@ async function renderInvoiceForm() {
             </div>
             <label class="option-toggle field-wide"><input type="checkbox" name="external_driver_enabled" value="yes" data-toggle-panel="external-driver-panel"><span>تكليف سائق خارجي (موظف مؤقت)</span></label>
             <div class="conditional-panel field-wide form-grid" id="external-driver-panel" hidden>
-              <div class="field"><label for="field-external_driver">اسم السائق الخارجي *</label><input id="field-external_driver" name="external_driver" type="text" list="external-driver-options" autocomplete="off" required><datalist id="external-driver-options">${externalDrivers.map(name => `<option value="${escapeHtml(name)}"></option>`).join("")}</datalist></div>
+              ${formField("external_driver", "اسم السائق الخارجي", "select", { values: externalDriverNames, required: true, emptyLabel: externalDriverNames.length ? "اختر سائقاً مسجلاً" : "سجّل السائق من شاشة السائقين الخارجيين" })}
               ${formField("external_driver_rate", "أجرة السائق لكل نقلة (₪)", "number", { required: true })}
               ${formField("external_driver_paid", "دفعة للسائق الآن (₪)", "number", { value: 0 })}
-              <p class="hint field-wide">تُحفظ أسماء السائقين تلقائيًا. الدفعة الآن تخصم من رصيد السائق ولا تُنقص قيمة فاتورة الزبون.</p>
+              <p class="hint field-wide">اختر سائقاً مسجلاً من القائمة. الدفعة الآن تخصم من رصيد السائق ولا تُنقص قيمة فاتورة الزبون.</p>
             </div>
             <label class="option-toggle field-wide"><input type="checkbox" name="security_enabled" value="yes" data-toggle-panel="security-panel"><span>إضافة فحوص أمنية</span></label>
             <div class="conditional-panel field-wide form-grid" id="security-panel" hidden>
@@ -347,7 +354,7 @@ const sectionConfigs = {
 
 async function renderSection(section) {
   const isReferenceList = section === "customers" || section === "trucks";
-  const [data, customers, trucks, relatedRecords, truckReport] = await Promise.all([
+  const [data, customers, trucks, relatedRecords, truckReport, regions] = await Promise.all([
     records(section, isReferenceList ? "" : activeFrom, isReferenceList ? "" : activeTo),
     records("customers"),
     records("trucks"),
@@ -356,6 +363,7 @@ async function renderSection(section) {
       ? api(`/api/truck-usage-report?from=${encodeURIComponent(activeFrom)}&to=${encodeURIComponent(activeTo)}`)
         .then(response => response.report)
       : Promise.resolve(null),
+    section === "customers" ? records("regions") : Promise.resolve([]),
   ]);
   const invoices = section === "customers" ? relatedRecords : [];
   currentRecords = data;
@@ -394,7 +402,8 @@ async function renderSection(section) {
     const truckSearch = section === "trucks"
       ? ` data-truck-search="${escapeHtml(`${row.name} ${row.plate || ""}`.toLocaleLowerCase())}" data-truck-registry="true"`
       : "";
-    return `<tr${truckSearch}>${config.cells(row, { invoices })}<td class="print-action">${recordActions(section, row.id, reportButton)}</td></tr>`;
+    const rowAttributes = section === "customers" ? ' data-customer-registry="true"' : truckSearch;
+    return `<tr${rowAttributes}>${config.cells(row, { invoices })}<td class="print-action">${recordActions(section, row.id, reportButton)}</td></tr>`;
   });
   const headingAction = `<button type="button" class="btn btn-secondary btn-small" data-export="${section}">تصدير Excel</button><button type="button" class="btn btn-secondary btn-small" data-print>طباعة / PDF</button>`;
   const customerSearch = section === "customers"
@@ -404,6 +413,18 @@ async function renderSection(section) {
     ? `<form class="card filters" id="truck-search-form"><div class="field"><label for="truck-search-input">ابحث عن الشاحنة بالاسم / النوع أو رقم اللوحة</label><input id="truck-search-input" type="search" placeholder="اكتب اسم الشاحنة أو نوعها أو رقم اللوحة…" autocomplete="off"></div><span class="hint" id="truck-search-count"></span></form>`
     : "";
   const reportContainer = section === "customers" ? `<div id="customer-report-container"></div>` : "";
+  const regionManagement = section === "customers"
+    ? `<section class="content-stack">
+        <form class="card form-card" id="region-form" data-section="regions">
+          <h3>إدارة المناطق</h3><p class="page-subtitle">أضف المناطق لتظهر كخيارات «من» و«إلى» عند إنشاء الفواتير.</p>
+          <div class="form-grid">${formField("name", "اسم المنطقة", "text", { required: true })}</div>
+          <div class="button-row"><button class="btn btn-primary" type="submit">حفظ المنطقة</button></div>
+        </form>
+        ${tableCard("المناطق المسجلة", ["اسم المنطقة", "إجراء"], regions.map(row =>
+          `<tr><td><strong>${escapeHtml(row.name)}</strong></td><td class="print-action">${recordActions("regions", row.id)}</td></tr>`
+        ), "لا توجد مناطق مسجلة. أضف المناطق التي تستخدمها في مسارات النقل.")}
+      </section>`
+    : "";
   return `${pageHeading(config.subtitle.replace(/^.+$/, labels[section]), config.subtitle, "")}
     <div class="stats-grid">${statCard(`إجمالي ${labels[section]}`, section === "customers" || section === "trucks" ? data.length : `${money(amountTotal)} <small>₪</small>`, config.icon, "accent")}
       ${statCard("عدد السجلات", data.length, "▤", "blue")}
@@ -420,6 +441,7 @@ async function renderSection(section) {
         <div class="button-row"><button class="btn btn-primary" type="submit">حفظ ${labels[section]}</button></div>
       </form>
       ${tableCard("السجل · " + data.length, config.headers, tableRows, `لا توجد ${labels[section]} خلال هذه الفترة. أضف سجلاً جديداً للبدء.`, headingAction)}
+      ${regionManagement}
       ${truckReport ? truckUsageReportMarkup(truckReport, trucks) : ""}
     </div>
     ${reportContainer}`;
@@ -557,7 +579,10 @@ async function renderReports() {
 }
 
 async function renderExternalDrivers() {
-  const { accounts } = await api("/api/external-driver-accounts");
+  const [{ accounts }, drivers] = await Promise.all([
+    api("/api/external-driver-accounts"),
+    records("external_drivers"),
+  ]);
   currentRecords = accounts;
   currentSection = "external_drivers";
   const earned = accounts.reduce((sum, account) => sum + Number(account.total_cost || 0), 0);
@@ -577,6 +602,21 @@ async function renderExternalDrivers() {
   const table = rows.length
     ? `<section class="card"><div class="card-header"><h3>حسابات السائقين</h3></div><div class="table-wrap"><table id="external-driver-list"><thead><tr><th>السائق الخارجي</th><th>الفواتير</th><th>النقلات</th><th>إجمالي المستحق</th><th>المدفوع</th><th>المتبقي</th><th>التقرير</th></tr></thead><tbody>${rows.join("")}</tbody></table></div></section>`
     : tableCard("حسابات السائقين", ["السائق الخارجي", "الفواتير", "النقلات", "إجمالي المستحق", "المدفوع", "المتبقي", "التقرير"], [], "لا توجد فواتير مسجلة لسائقين خارجيين حتى الآن.");
+  const driverRows = drivers.map(driver =>
+    `<tr><td><strong>${escapeHtml(driver.name)}</strong></td><td>${escapeHtml(driver.phone || "—")}</td><td>${escapeHtml(driver.notes || "—")}</td><td class="print-action">${recordActions("external_drivers", driver.id)}</td></tr>`
+  );
+  const driverRegistry = `<section class="content-stack">
+      <form class="card form-card" id="driver-record-form" data-section="external_drivers">
+        <h3>إضافة سائق خارجي</h3><p class="page-subtitle">سجّل أسماء السائقين لتسهيل اختيارهم عند إنشاء الفواتير.</p>
+        <div class="form-grid">
+          ${formField("name", "اسم السائق", "text", { required: true })}
+          ${formField("phone", "رقم الهاتف", "tel")}
+          ${formField("notes", "ملاحظات", "textarea", { wide: true })}
+        </div>
+        <div class="button-row"><button class="btn btn-primary" type="submit">حفظ السائق</button></div>
+      </form>
+      ${tableCard("السائقون المسجلون", ["اسم السائق", "الهاتف", "ملاحظات", "إجراء"], driverRows, "لا يوجد سائقون مسجلون. أضف سائقاً جديداً للبدء.")}
+    </section>`;
   return `${pageHeading("حسابات السائقين الخارجيين", "ابحث عن سائق، راجع مستحقاته ودفعاته، وسجّل دفعة من حسابه.", `<button type="button" class="btn btn-secondary" data-print>طباعة / PDF</button><button type="button" class="btn btn-secondary" data-export="external_drivers">تصدير Excel</button>`)}
     <div class="stats-grid">
       ${statCard("السائقون", accounts.length, "♙", "blue")}
@@ -585,6 +625,7 @@ async function renderExternalDrivers() {
       ${statCard("المتبقي للسائقين", `${money(balance)} <small>₪</small>`, "◷", "red")}
     </div>
     <form class="card filters" id="external-driver-search-form"><div class="field"><label for="external-driver-search-input">ابحث عن سائق خارجي بالاسم</label><input id="external-driver-search-input" type="search" placeholder="اكتب اسم السائق…" autocomplete="off"></div><span class="hint" id="external-driver-search-count"></span></form>
+    ${driverRegistry}
     ${table}
     <div id="external-driver-account-container"></div>`;
 }
@@ -609,7 +650,7 @@ function externalDriverAccountMarkup(account) {
         </div>
         <div class="button-row"><button class="btn btn-primary" type="submit">حفظ الدفعة</button></div>
       </form>`
-    : `<section class="card card-pad"><strong>تم سداد كامل مستحقات هذا السائق.</strong></section>`;
+    : `<section class="card card-pad"><strong>${account.total_cost > 0 ? "تم سداد كامل مستحقات هذا السائق." : "لا توجد مستحقات مسجلة لهذا السائق حتى الآن."}</strong></section>`;
   return `<section class="card customer-report external-driver-account">
     <div class="card-header report-heading">
       <div><span class="eyebrow">كشف حساب السائق الخارجي</span><h2>${escapeHtml(account.name)}</h2><p>تفاصيل مستحقات النقل والفحوص الأمنية والدفعات المسجلة</p></div>
@@ -840,7 +881,7 @@ function bindPage() {
   const search = document.getElementById("customer-search-input");
   if (search) search.addEventListener("input", () => {
     const query = search.value.trim().toLocaleLowerCase();
-    const rows = [...document.querySelectorAll("#customer-search-form ~ .content-stack table tbody tr")];
+    const rows = [...document.querySelectorAll("#customer-search-form ~ .content-stack table tbody tr[data-customer-registry='true']")];
     let visible = 0;
     for (const row of rows) {
       row.hidden = !row.textContent.toLocaleLowerCase().includes(query);
@@ -877,43 +918,44 @@ function bindPage() {
   document.querySelectorAll("[data-driver-account]").forEach(button => button.addEventListener("click", () => {
     showExternalDriverAccount(button.dataset.driverAccount);
   }));
-  const recordForm = document.getElementById("record-form");
-  if (recordForm && recordForm.dataset.section === "payments") {
-    const customer = recordForm.elements.namedItem("customer");
-    const invoice = recordForm.elements.namedItem("invoice_no");
-    const method = recordForm.elements.namedItem("method");
-    const checkPanel = document.getElementById("payment-check-panel");
-    customer.addEventListener("change", () => {
-      invoice.value = "";
-      for (const option of invoice.options) {
-        option.hidden = Boolean(option.dataset.customer && option.dataset.customer !== customer.value);
-      }
+  const recordForms = [...document.querySelectorAll("form[data-section]")];
+  for (const recordForm of recordForms) {
+    if (recordForm.dataset.section === "payments") {
+      const customer = recordForm.elements.namedItem("customer");
+      const invoice = recordForm.elements.namedItem("invoice_no");
+      const method = recordForm.elements.namedItem("method");
+      const checkPanel = document.getElementById("payment-check-panel");
+      customer.addEventListener("change", () => {
+        invoice.value = "";
+        for (const option of invoice.options) {
+          option.hidden = Boolean(option.dataset.customer && option.dataset.customer !== customer.value);
+        }
+      });
+      const syncCheckPanel = () => {
+        const isCheck = method.value === "شيك";
+        checkPanel.hidden = !isCheck;
+        checkPanel.querySelectorAll("input, select, textarea").forEach(field => {
+          field.disabled = !isCheck;
+        });
+      };
+      method.addEventListener("change", syncCheckPanel);
+      syncCheckPanel();
+    }
+    recordForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      const data = Object.fromEntries(new FormData(recordForm).entries());
+      try {
+        const section = recordForm.dataset.section;
+        const recordId = recordForm.dataset.editId;
+        await api(recordId ? `/api/records?section=${section}&id=${recordId}` : "/api/records", {
+          method: recordId ? "PUT" : "POST",
+          body: JSON.stringify(recordId ? { data } : { section, data }),
+        });
+        toast(`تم ${recordId ? "تحديث" : "حفظ"} ${labels[section]} بنجاح.`);
+        await render();
+      } catch (error) { toast(error.message, true); }
     });
-    const syncCheckPanel = () => {
-      const isCheck = method.value === "شيك";
-      checkPanel.hidden = !isCheck;
-      checkPanel.querySelectorAll("input, select, textarea").forEach(field => {
-        field.disabled = !isCheck;
-      });
-    };
-    method.addEventListener("change", syncCheckPanel);
-    syncCheckPanel();
   }
-  if (recordForm) recordForm.addEventListener("submit", async event => {
-    event.preventDefault();
-    const formData = new FormData(recordForm);
-    const data = Object.fromEntries(formData.entries());
-    try {
-      const section = recordForm.dataset.section;
-      const recordId = recordForm.dataset.editId;
-      await api(recordId ? `/api/records?section=${section}&id=${recordId}` : "/api/records", {
-        method: recordId ? "PUT" : "POST",
-        body: JSON.stringify(recordId ? { data } : { section, data }),
-      });
-      toast(`تم ${recordId ? "تحديث" : "حفظ"} ${labels[section]} بنجاح.`);
-      await render();
-    } catch (error) { toast(error.message, true); }
-  });
   const invoiceForm = document.getElementById("invoice-form");
   if (invoiceForm) invoiceForm.addEventListener("submit", async event => {
     event.preventDefault();
@@ -930,8 +972,9 @@ function bindPage() {
     } catch (error) { toast(error.message, true); }
   });
   document.querySelectorAll("[data-edit]").forEach(button => button.addEventListener("click", async () => {
-    const form = document.getElementById("record-form");
     const section = button.dataset.edit;
+    const form = recordForms.find(candidate => candidate.dataset.section === section);
+    if (!form) return;
     try {
       const { record } = await api(`/api/records?section=${section}&id=${button.dataset.id}`);
       for (const [name, value] of Object.entries(record)) {
@@ -955,7 +998,12 @@ function bindPage() {
   }));
   document.querySelectorAll("[data-delete]").forEach(button => button.addEventListener("click", async () => {
     const section = button.dataset.delete;
-    if (!confirm("هل أنت متأكد من حذف هذا السجل؟ لا يمكن التراجع عن الحذف.")) return;
+    const confirmation = section === "external_drivers"
+      ? "سيُحذف السائق من قائمة المسجلين، مع الاحتفاظ بفواتيره ودفعاته التاريخية. هل تريد المتابعة؟"
+      : section === "regions"
+        ? "سيُحذف اسم المنطقة من خيارات الفواتير الجديدة، وستبقى المسارات المسجلة كما هي. هل تريد المتابعة؟"
+        : "هل أنت متأكد من حذف هذا السجل؟ لا يمكن التراجع عن الحذف.";
+    if (!confirm(confirmation)) return;
     try {
       await api(`/api/records?section=${section}&id=${button.dataset.id}`, { method: "DELETE" });
       toast("تم حذف السجل.");

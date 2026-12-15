@@ -14,6 +14,71 @@ class RecordTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_regions_can_be_created_edited_and_deleted(self):
+        region = app.create_record(self.db_path, "regions", {"name": "نابلس"})
+        updated = app.update_record(
+            self.db_path,
+            "regions",
+            region["id"],
+            {"name": "جنين"},
+        )
+
+        self.assertEqual(updated["name"], "جنين")
+        self.assertEqual([item["name"] for item in app.list_records(self.db_path, "regions")], ["جنين"])
+        self.assertTrue(app.delete_record(self.db_path, "regions", region["id"]))
+        self.assertEqual(app.list_records(self.db_path, "regions"), [])
+
+    def test_registered_external_driver_appears_in_accounts_and_rename_updates_ledger(self):
+        driver = app.create_record(
+            self.db_path,
+            "external_drivers",
+            {"name": "سائق مسجل", "phone": "0599000000"},
+        )
+        self.assertEqual(app.get_external_driver_accounts(self.db_path)[0]["name"], "سائق مسجل")
+
+        app.create_record(
+            self.db_path,
+            "invoices",
+            {
+                "invoice_no": "DRIVER-RENAME-1",
+                "customer": "زبون السائق",
+                "qty": 1,
+                "unit_price": 100,
+                "external_driver_enabled": "yes",
+                "external_driver": "سائق مسجل",
+                "external_driver_rate": 40,
+            },
+        )
+        app.create_record(
+            self.db_path,
+            "driver_payments",
+            {"external_driver": "سائق مسجل", "amount": 10},
+        )
+
+        app.update_record(
+            self.db_path,
+            "external_drivers",
+            driver["id"],
+            {"name": "السائق المعدل", "phone": "0566000000"},
+        )
+
+        invoice = app.list_records(self.db_path, "invoices")[0]
+        payment = app.list_records(self.db_path, "driver_payments")[0]
+        self.assertEqual(invoice["external_driver"], "السائق المعدل")
+        self.assertEqual(payment["external_driver"], "السائق المعدل")
+        account = app.get_external_driver_account(self.db_path, "السائق المعدل")
+        self.assertEqual(account["total_cost"], 40)
+        self.assertEqual(account["paid"], 10)
+
+    def test_registered_driver_and_region_names_must_be_unique(self):
+        app.create_record(self.db_path, "regions", {"name": "رام الله"})
+        app.create_record(self.db_path, "external_drivers", {"name": "سائق"})
+
+        with self.assertRaisesRegex(ValueError, "اسم المنطقة"):
+            app.create_record(self.db_path, "regions", {"name": "رام الله"})
+        with self.assertRaisesRegex(ValueError, "اسم السائق"):
+            app.create_record(self.db_path, "external_drivers", {"name": "سائق"})
+
     def test_invoice_total_and_outstanding_are_calculated(self):
         record = app.create_record(
             self.db_path,

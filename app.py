@@ -18,6 +18,8 @@ MONEY = Decimal("0.01")
 FIELDS = {
     "customers": {"name", "phone", "city", "notes"},
     "trucks": {"name", "plate", "notes"},
+    "external_drivers": {"name", "phone", "notes"},
+    "regions": {"name"},
     "invoices": {
         "invoice_no", "date", "customer", "truck", "origin", "destination",
         "cargo", "qty", "unit_price", "discount", "paid", "container",
@@ -43,6 +45,8 @@ FIELDS = {
 REQUIRED = {
     "customers": {"name"},
     "trucks": {"name"},
+    "external_drivers": {"name"},
+    "regions": {"name"},
     "invoices": {"customer", "qty", "unit_price"},
     "payments": {"customer", "amount"},
     "driver_payments": {"external_driver", "amount"},
@@ -410,6 +414,9 @@ def sync_payment_check(connection, payment_id, payment):
 def create_record(db_path, section, data):
     payload, amount = normalize_record(section, data)
     with connect(db_path) as connection:
+        if section in {"external_drivers", "regions"}:
+            connection.execute("BEGIN IMMEDIATE")
+            ensure_unique_reference_name(connection, section, payload["name"])
         if section == "driver_payments":
             connection.execute("BEGIN IMMEDIATE")
             validate_driver_payment(connection, payload, amount)
@@ -445,6 +452,21 @@ def ensure_invoice_number_available(connection, invoice_no, exclude_id=None):
     for row in rows:
         if row["id"] != exclude_id and json.loads(row["payload"]).get("invoice_no") == invoice_no:
             raise ValueError("رقم الفاتورة مستخدم من قبل.")
+
+
+def ensure_unique_reference_name(connection, section, name, exclude_id=None):
+    rows = connection.execute(
+        "SELECT id, payload FROM records WHERE section = ?",
+        (section,),
+    ).fetchall()
+    normalized_name = name.casefold()
+    for row in rows:
+        if row["id"] == exclude_id:
+            continue
+        existing_name = json.loads(row["payload"]).get("name", "")
+        if existing_name.casefold() == normalized_name:
+            label = "اسم السائق" if section == "external_drivers" else "اسم المنطقة"
+            raise ValueError(f"{label} مسجل من قبل.")
 
 
 def validate_linked_payment(connection, payload, amount, exclude_id=None):
@@ -551,7 +573,7 @@ def get_record(db_path, section, record_id):
 def update_record(db_path, section, record_id, data):
     payload, amount = normalize_record(section, data)
     with connect(db_path) as connection:
-        if section in {"invoices", "driver_payments", "payments", "checks"}:
+        if section in {"invoices", "driver_payments", "payments", "checks", "external_drivers", "regions"}:
             connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
             "SELECT payload FROM records WHERE section = ? AND id = ?",
@@ -560,6 +582,26 @@ def update_record(db_path, section, record_id, data):
         if not existing:
             return None
         old_payload = json.loads(existing["payload"])
+        if section in {"external_drivers", "regions"}:
+            ensure_unique_reference_name(connection, section, payload["name"], record_id)
+        if section == "external_drivers" and old_payload.get("name") != payload.get("name"):
+            for linked_section in ("invoices", "driver_payments"):
+                linked_rows = connection.execute(
+                    "SELECT id, payload FROM records WHERE section = ?",
+                    (linked_section,),
+                ).fetchall()
+                for linked_row in linked_rows:
+                    linked_payload = json.loads(linked_row["payload"])
+                    if linked_payload.get("external_driver") == old_payload["name"]:
+                        linked_payload["external_driver"] = payload["name"]
+                        connection.execute(
+                            "UPDATE records SET payload = ? WHERE section = ? AND id = ?",
+                            (
+                                json.dumps(linked_payload, ensure_ascii=False),
+                                linked_section,
+                                linked_row["id"],
+                            ),
+                        )
         if section == "checks":
             payload["invoice_id"] = old_payload.get("invoice_id", 0)
             payload["payment_id"] = old_payload.get("payment_id", 0)
@@ -1101,6 +1143,23 @@ def get_external_driver_accounts(db_path):
             "paid": paid,
             "balance": round(driver["total_cost"] - paid, 2),
         })
+    known_names = {account["name"] for account in accounts}
+    for driver in list_records(db_path, "external_drivers"):
+        if driver["name"] in known_names:
+            continue
+        accounts.append({
+            "name": driver["name"],
+            "invoice_count": 0,
+            "trips": 0,
+            "driver_cost": 0,
+            "security_checks": 0,
+            "security_cost": 0,
+            "total_cost": 0,
+            "invoices": [],
+            "paid": 0,
+            "balance": 0,
+        })
+    accounts.sort(key=lambda account: account["name"].casefold())
     return accounts
 
 
