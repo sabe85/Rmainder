@@ -1,6 +1,10 @@
 import json
 import os
+import re
 import sqlite3
+import ssl
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -11,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("FLEET_DB", ROOT / "data" / "fleet.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 HOST = os.environ.get("HOST") or ("0.0.0.0" if "PORT" in os.environ else "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8765"))
 MONEY = Decimal("0.01")
@@ -72,34 +77,225 @@ NUMERIC_FIELDS = {
 STATUS_VALUES = {"معلق", "مصروف", "ملغي"}
 
 
+class _Row(dict):
+    def __init__(self, mapping):
+        super().__init__(mapping)
+        self._values = list(mapping.values())
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+def _qmark_to_dollar(sql):
+    out = []
+    in_single = False
+    in_double = False
+    idx = 0
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < len(sql) and sql[i + 1] == "'":
+                out.append("''")
+                i += 2
+                continue
+            in_single = not in_single
+            out.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            out.append(ch)
+        elif ch == "?" and not in_single and not in_double:
+            idx += 1
+            out.append(f"${idx}")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _NeonHttpCursor:
+    def __init__(self, endpoint, conn_str, ssl_ctx):
+        self._endpoint = endpoint
+        self._conn_str = conn_str
+        self._ssl_ctx = ssl_ctx
+        self._rows = []
+        self._lastrowid = None
+        self.rowcount = -1
+
+    def _post_sql(self, sql, params=()):
+        pg_sql = _qmark_to_dollar(sql.strip())
+        upper_sql = pg_sql.lstrip().upper()
+        appended_returning = False
+        if upper_sql.startswith("INSERT INTO ") and " RETURNING " not in f" {upper_sql} ":
+            pg_sql = f"{pg_sql} RETURNING id"
+            appended_returning = True
+
+        payload = json.dumps(
+            {"query": pg_sql, "params": list(params or ())},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            self._endpoint,
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Neon-Connection-String": self._conn_str,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, context=self._ssl_ctx, timeout=30) as resp:
+                raw_body = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Neon SQL HTTP error ({exc.code}): {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Neon SQL connection failed: {exc.reason}") from exc
+
+        data = json.loads(raw_body) if raw_body else {}
+        if isinstance(data, dict) and data.get("message") and "rows" not in data:
+            raise RuntimeError(f"Neon SQL error: {data['message']}")
+
+        rows_raw = data.get("rows") if isinstance(data, dict) else data
+        if not isinstance(rows_raw, list):
+            rows_raw = []
+
+        rc = data.get("rowCount") if isinstance(data, dict) else None
+        if rc is None and isinstance(data, dict):
+            rc = data.get("row_count")
+        self.rowcount = int(rc) if isinstance(rc, int) else len(rows_raw)
+
+        parsed_rows = []
+        for item in rows_raw:
+            if isinstance(item, dict):
+                parsed_rows.append(_Row(item))
+            elif isinstance(item, list):
+                fields = data.get("fields", []) if isinstance(data, dict) else []
+                mapping = {
+                    (fields[i].get("name") if i < len(fields) and isinstance(fields[i], dict) else f"col_{i}"): val
+                    for i, val in enumerate(item)
+                }
+                row_obj = _Row(mapping)
+                row_obj._values = list(item)
+                parsed_rows.append(row_obj)
+
+        if appended_returning and parsed_rows:
+            first = parsed_rows[0]
+            self._lastrowid = first["id"] if "id" in first else first[0]
+            self._rows = []
+        else:
+            self._lastrowid = None
+            self._rows = parsed_rows
+
+    def execute(self, sql, params=()):
+        stripped = sql.strip().upper()
+        if stripped.startswith("BEGIN"):
+            self._rows = []
+            self.rowcount = 0
+            return self
+        self._post_sql(sql, params)
+        return self
+
+    def executemany(self, sql, seq_of_params):
+        for params in seq_of_params:
+            self._post_sql(sql, params)
+        return self
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    @property
+    def lastrowid(self):
+        return self._lastrowid
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _NeonHttpConnection:
+    def __init__(self, database_url):
+        parsed = urlparse(database_url)
+        host = parsed.hostname
+        if not host:
+            raise ValueError("رابط DATABASE_URL غير صالح.")
+        self._endpoint = f"https://{host}/sql"
+        self._conn_str = database_url
+        self._ssl_ctx = ssl.create_default_context()
+
+    def cursor(self):
+        return _NeonHttpCursor(self._endpoint, self._conn_str, self._ssl_ctx)
+
+    def execute(self, sql, params=()):
+        cur = self.cursor()
+        return cur.execute(sql, params)
+
+    def executemany(self, sql, seq_of_params):
+        cur = self.cursor()
+        return cur.executemany(sql, seq_of_params)
+
+    def commit(self):
+        return None
+
+    def close(self):
+        return None
+
+
 @contextmanager
 def connect(db_path=DB_PATH):
-    db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(db_path))
-    connection.row_factory = sqlite3.Row
-    try:
-        yield connection
-        connection.commit()
-    finally:
-        connection.close()
+    if DATABASE_URL:
+        connection = _NeonHttpConnection(DATABASE_URL)
+        try:
+            yield connection
+            connection.commit()
+        finally:
+            connection.close()
+    else:
+        db_path = Path(db_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(str(db_path))
+        connection.row_factory = sqlite3.Row
+        try:
+            yield connection
+            connection.commit()
+        finally:
+            connection.close()
 
 
 def init_db(db_path=DB_PATH, demo=True):
     with connect(db_path) as connection:
-        connection.execute(
-            """CREATE TABLE IF NOT EXISTS records (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                section TEXT NOT NULL,
-                record_date TEXT NOT NULL,
-                amount REAL NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT '',
-                customer TEXT NOT NULL DEFAULT '',
-                truck TEXT NOT NULL DEFAULT '',
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )"""
-        )
+        if DATABASE_URL:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS records (
+                    id SERIAL PRIMARY KEY,
+                    section TEXT NOT NULL,
+                    record_date TEXT NOT NULL,
+                    amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT '',
+                    customer TEXT NOT NULL DEFAULT '',
+                    truck TEXT NOT NULL DEFAULT '',
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP::text
+                )"""
+            )
+        else:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS records (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    section TEXT NOT NULL,
+                    record_date TEXT NOT NULL,
+                    amount REAL NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT '',
+                    customer TEXT NOT NULL DEFAULT '',
+                    truck TEXT NOT NULL DEFAULT '',
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )"""
+            )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_section_date ON records(section, record_date)"
         )
@@ -1001,398 +1197,3 @@ def get_truck_usage_report(db_path, start="", end=""):
             "name": name or "غير محددة",
             "diesel_liters": Decimal("0"),
             "diesel_cost": Decimal("0"),
-            "refuel_count": 0,
-            "fuel_dates": [],
-            "fuel_stations": [],
-            "maintenance_cost": Decimal("0"),
-            "repair_count": 0,
-        })
-
-    for truck in list_records(db_path, "trucks"):
-        get_truck(truck.get("name"))
-    for record in list_records(db_path, "diesel", start, end):
-        truck = get_truck(record.get("truck"))
-        truck["diesel_liters"] += Decimal(str(record.get("liters", 0) or 0))
-        truck["diesel_cost"] += Decimal(str(record.get("amount", 0) or 0))
-        truck["refuel_count"] += 1
-        fuel_date = str(record.get("date") or "").strip()
-        if fuel_date and fuel_date not in truck["fuel_dates"]:
-            truck["fuel_dates"].append(fuel_date)
-        station = str(record.get("station") or "").strip()
-        if station and station not in truck["fuel_stations"]:
-            truck["fuel_stations"].append(station)
-    for record in list_records(db_path, "repairs", start, end):
-        truck = get_truck(record.get("truck"))
-        truck["maintenance_cost"] += Decimal(str(record.get("amount", 0) or 0))
-        truck["repair_count"] += 1
-
-    result = []
-    for truck in sorted(trucks.values(), key=lambda item: item["name"].casefold()):
-        truck["total_cost"] = truck["diesel_cost"] + truck["maintenance_cost"]
-        truck["fuel_dates"].sort()
-        truck["fuel_stations"].sort(key=str.casefold)
-        for field in ("diesel_liters", "diesel_cost", "maintenance_cost", "total_cost"):
-            truck[field] = round(float(truck[field]), 2)
-        result.append(truck)
-    return {
-        "trucks": result,
-        "diesel_liters": round(sum(truck["diesel_liters"] for truck in result), 2),
-        "diesel_cost": round(sum(truck["diesel_cost"] for truck in result), 2),
-        "maintenance_cost": round(sum(truck["maintenance_cost"] for truck in result), 2),
-        "total_cost": round(sum(truck["total_cost"] for truck in result), 2),
-    }
-
-
-def invoice_driver_costs(invoice):
-    qty = Decimal(str(invoice.get("qty", 0) or 0))
-    driver_cost = (
-        Decimal(str(invoice.get("external_driver_rate", 0) or 0)) * qty
-        if invoice.get("external_driver_enabled") == "yes"
-        else Decimal("0")
-    )
-    security_checks = (
-        Decimal(str(invoice.get("security_checks_per_trip", 0) or 0)) * qty
-        if invoice.get("security_enabled") == "yes"
-        else Decimal("0")
-    )
-    security_cost = (
-        security_checks * Decimal(str(invoice.get("security_rate", 0) or 0))
-        if invoice.get("security_enabled") == "yes"
-        else Decimal("0")
-    )
-    return qty, driver_cost, security_checks, security_cost, driver_cost + security_cost
-
-
-def get_external_driver_report(db_path, start="", end=""):
-    for selected_date in (start, end):
-        if selected_date:
-            try:
-                date.fromisoformat(selected_date)
-            except ValueError:
-                raise ValueError("صيغة تاريخ التقرير غير صحيحة.")
-    if start and end and start > end:
-        raise ValueError("تاريخ بداية التقرير يجب أن يسبق تاريخ النهاية.")
-
-    drivers = {}
-    for invoice in list_records(db_path, "invoices", start, end):
-        if invoice.get("external_driver_enabled") != "yes" or not invoice.get("external_driver"):
-            continue
-        name = invoice["external_driver"]
-        qty, driver_cost, security_checks, security_cost, total_cost = invoice_driver_costs(invoice)
-        item = {
-            "id": invoice["id"],
-            "invoice_no": invoice.get("invoice_no", ""),
-            "date": invoice.get("date", ""),
-            "customer": invoice.get("customer", ""),
-            "origin": invoice.get("origin", ""),
-            "destination": invoice.get("destination", ""),
-            "qty": float(qty),
-            "driver_cost": float(driver_cost),
-            "security_checks": float(security_checks),
-            "security_cost": float(security_cost),
-            "external_driver_paid": float(invoice.get("external_driver_paid", 0) or 0),
-            "total_cost": float(total_cost),
-        }
-        driver = drivers.setdefault(name, {
-            "name": name,
-            "invoice_count": 0,
-            "trips": Decimal("0"),
-            "driver_cost": Decimal("0"),
-            "security_checks": Decimal("0"),
-            "security_cost": Decimal("0"),
-            "total_cost": Decimal("0"),
-            "invoices": [],
-        })
-        driver["invoice_count"] += 1
-        driver["trips"] += qty
-        driver["driver_cost"] += driver_cost
-        driver["security_checks"] += security_checks
-        driver["security_cost"] += security_cost
-        driver["total_cost"] += total_cost
-        driver["invoices"].append(item)
-
-    result = []
-    for driver in sorted(drivers.values(), key=lambda item: item["name"].casefold()):
-        for field in ("trips", "driver_cost", "security_checks", "security_cost", "total_cost"):
-            driver[field] = round(float(driver[field]), 2)
-        result.append(driver)
-    return {
-        "drivers": result,
-        "invoice_count": sum(driver["invoice_count"] for driver in result),
-        "trips": round(sum(driver["trips"] for driver in result), 2),
-        "total_cost": round(sum(driver["total_cost"] for driver in result), 2),
-    }
-
-
-def get_external_driver_accounts(db_path):
-    report = get_external_driver_report(db_path)
-    payments = list_records(db_path, "driver_payments")
-    paid_by_driver = {}
-    for payment in payments:
-        name = payment.get("external_driver", "")
-        paid_by_driver[name] = paid_by_driver.get(name, 0) + float(payment.get("amount", 0) or 0)
-    accounts = []
-    for driver in report["drivers"]:
-        invoice_paid = sum(
-            float(invoice.get("external_driver_paid", 0) or 0)
-            for invoice in driver["invoices"]
-        )
-        paid = round(invoice_paid + paid_by_driver.get(driver["name"], 0), 2)
-        accounts.append({
-            **driver,
-            "paid": paid,
-            "balance": round(driver["total_cost"] - paid, 2),
-        })
-    known_names = {account["name"] for account in accounts}
-    for driver in list_records(db_path, "external_drivers"):
-        if driver["name"] in known_names:
-            continue
-        accounts.append({
-            "name": driver["name"],
-            "invoice_count": 0,
-            "trips": 0,
-            "driver_cost": 0,
-            "security_checks": 0,
-            "security_cost": 0,
-            "total_cost": 0,
-            "invoices": [],
-            "paid": 0,
-            "balance": 0,
-        })
-    accounts.sort(key=lambda account: account["name"].casefold())
-    return accounts
-
-
-def get_external_driver_account(db_path, driver_name):
-    driver_name = str(driver_name or "").strip()
-    if not driver_name or len(driver_name) > 200:
-        raise ValueError("اسم السائق الخارجي غير صالح.")
-    account = next(
-        (driver for driver in get_external_driver_accounts(db_path) if driver["name"] == driver_name),
-        None,
-    )
-    if account is None:
-        raise ValueError("لم يتم العثور على السائق الخارجي.")
-
-    entries = []
-    for invoice in account["invoices"]:
-        entries.append({
-            "id": invoice["id"],
-            "date": invoice["date"],
-            "type": "استحقاق",
-            "reference": invoice.get("invoice_no", ""),
-            "description": f"أجرة النقل والفحوص الأمنية · {invoice.get('customer', '')}",
-            "debit": invoice["total_cost"],
-            "credit": 0,
-            "sort_order": 0,
-        })
-        invoice_payment = float(invoice.get("external_driver_paid", 0) or 0)
-        if invoice_payment:
-            entries.append({
-                "id": invoice["id"],
-                "date": invoice["date"],
-                "type": "دفعة",
-                "reference": invoice.get("invoice_no", ""),
-                "description": "دفعة مدفوعة عند إنشاء الفاتورة",
-                "debit": 0,
-                "credit": invoice_payment,
-                "sort_order": 1,
-            })
-    for payment in list_records(db_path, "driver_payments"):
-        if payment.get("external_driver") == driver_name:
-            entries.append({
-                "id": payment["id"],
-                "date": payment.get("date", ""),
-                "type": "دفعة",
-                "reference": payment.get("method", ""),
-                "description": payment.get("note", "") or "دفعة للسائق الخارجي",
-                "debit": 0,
-                "credit": float(payment.get("amount", 0) or 0),
-                "sort_order": 2,
-            })
-    entries.sort(key=lambda entry: (entry["date"], entry["sort_order"], entry["id"]))
-    running_balance = Decimal("0")
-    for entry in entries:
-        running_balance += Decimal(str(entry["debit"])) - Decimal(str(entry["credit"]))
-        entry["balance"] = round(float(running_balance), 2)
-        entry.pop("sort_order")
-    return {**account, "entries": entries}
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "Wasel/1.0"
-
-    def send_json(self, status, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def send_file(self, filename, content_type):
-        path = ROOT / filename
-        body = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        parsed = urlparse(self.path)
-        if parsed.path == "/":
-            return self.send_file("index.html", "text/html; charset=utf-8")
-        if parsed.path == "/styles.css":
-            return self.send_file("styles.css", "text/css; charset=utf-8")
-        if parsed.path == "/app.js":
-            return self.send_file("app.js", "text/javascript; charset=utf-8")
-        if parsed.path == "/api/records":
-            query = parse_qs(parsed.query)
-            try:
-                section = query.get("section", [""])[0]
-                if query.get("id"):
-                    record = get_record(DB_PATH, section, int(query["id"][0]))
-                    if record is None:
-                        return self.send_json(404, {"error": "لم يتم العثور على السجل."})
-                    return self.send_json(200, {"record": record})
-                records = list_records(
-                    DB_PATH,
-                    section,
-                    query.get("from", [""])[0],
-                    query.get("to", [""])[0],
-                )
-                return self.send_json(200, {"records": records})
-            except ValueError as error:
-                return self.send_json(400, {"error": str(error)})
-        if parsed.path == "/api/summary":
-            query = parse_qs(parsed.query)
-            return self.send_json(
-                200,
-                get_summary(
-                    DB_PATH,
-                    query.get("from", [""])[0],
-                    query.get("to", [""])[0],
-                ),
-            )
-        if parsed.path == "/api/customer-report":
-            query = parse_qs(parsed.query)
-            try:
-                report = get_customer_report(
-                    DB_PATH,
-                    query.get("customer", [""])[0],
-                )
-                return self.send_json(200, {"report": report})
-            except ValueError as error:
-                return self.send_json(400, {"error": str(error)})
-        if parsed.path == "/api/truck-usage-report":
-            query = parse_qs(parsed.query)
-            try:
-                report = get_truck_usage_report(
-                    DB_PATH,
-                    query.get("from", [""])[0],
-                    query.get("to", [""])[0],
-                )
-                return self.send_json(200, {"report": report})
-            except ValueError as error:
-                return self.send_json(400, {"error": str(error)})
-        if parsed.path == "/api/external-driver-report":
-            query = parse_qs(parsed.query)
-            try:
-                report = get_external_driver_report(
-                    DB_PATH,
-                    query.get("from", [""])[0],
-                    query.get("to", [""])[0],
-                )
-                return self.send_json(200, {"report": report})
-            except ValueError as error:
-                return self.send_json(400, {"error": str(error)})
-        if parsed.path == "/api/external-driver-accounts":
-            return self.send_json(200, {"accounts": get_external_driver_accounts(DB_PATH)})
-        if parsed.path == "/api/external-driver-account":
-            query = parse_qs(parsed.query)
-            try:
-                account = get_external_driver_account(
-                    DB_PATH,
-                    query.get("driver", [""])[0],
-                )
-                return self.send_json(200, {"account": account})
-            except ValueError as error:
-                return self.send_json(400, {"error": str(error)})
-        return self.send_json(404, {"error": "المسار غير موجود."})
-
-    def do_POST(self):
-        if urlparse(self.path).path != "/api/records":
-            return self.send_json(404, {"error": "المسار غير موجود."})
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 1_000_000:
-                raise ValueError("حجم الطلب غير صالح.")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(body, dict):
-                raise ValueError("صيغة الطلب غير صالحة.")
-            record = create_record(DB_PATH, body.get("section", ""), body.get("data", {}))
-            return self.send_json(201, {"record": record})
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as error:
-            return self.send_json(400, {"error": str(error) or "البيانات المرسلة غير صالحة."})
-        except sqlite3.Error:
-            return self.send_json(500, {"error": "تعذّر حفظ السجل في قاعدة البيانات."})
-
-    def do_PUT(self):
-        if urlparse(self.path).path != "/api/records":
-            return self.send_json(404, {"error": "المسار غير موجود."})
-        query = parse_qs(urlparse(self.path).query)
-        try:
-            section = query.get("section", [""])[0]
-            record_id = int(query.get("id", [""])[0])
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 1_000_000 or record_id <= 0:
-                raise ValueError("بيانات الطلب غير صالحة.")
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            if not isinstance(body, dict):
-                raise ValueError("صيغة الطلب غير صالحة.")
-            record = update_record(DB_PATH, section, record_id, body.get("data", {}))
-            if record is None:
-                return self.send_json(404, {"error": "لم يتم العثور على السجل."})
-            return self.send_json(200, {"record": record})
-        except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as error:
-            return self.send_json(400, {"error": str(error) or "البيانات المرسلة غير صالحة."})
-        except sqlite3.Error:
-            return self.send_json(500, {"error": "تعذّر تحديث السجل في قاعدة البيانات."})
-
-    def do_DELETE(self):
-        parsed = urlparse(self.path)
-        if parsed.path != "/api/records":
-            return self.send_json(404, {"error": "المسار غير موجود."})
-        query = parse_qs(parsed.query)
-        try:
-            section = query.get("section", [""])[0]
-            record_id = int(query.get("id", [""])[0])
-            if not delete_record(DB_PATH, section, record_id):
-                return self.send_json(404, {"error": "لم يتم العثور على السجل."})
-            return self.send_json(200, {"deleted": True})
-        except (ValueError, sqlite3.Error) as error:
-            status = 400 if isinstance(error, ValueError) else 500
-            message = str(error) if isinstance(error, ValueError) else "تعذّر حذف السجل."
-            return self.send_json(status, {"error": message})
-
-    def log_message(self, format_string, *args):
-        print("%s - %s" % (self.address_string(), format_string % args))
-
-
-def run():
-    init_db()
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"واصل لإدارة النقل يعمل على http://{HOST}:{PORT}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nتم إيقاف الخادم.")
-    finally:
-        server.server_close()
-
-
-if __name__ == "__main__":
-    run()
