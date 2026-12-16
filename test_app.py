@@ -14,6 +14,124 @@ class RecordTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
+    def test_employee_profile_transactions_and_invoice_trips_are_reported_by_month(self):
+        employee = app.create_record(
+            self.db_path,
+            "employees",
+            {
+                "name": "سائق الشركة",
+                "phone": "0599123456",
+                "position": "سائق شركة",
+                "monthly_salary": 3000,
+                "notes": "دوام منتظم",
+            },
+        )
+        app.create_record(
+            self.db_path,
+            "employee_transactions",
+            {
+                "date": "2026-12-10",
+                "employee": "سائق الشركة",
+                "type": "راتب",
+                "amount": 3000,
+                "month": "2026-12",
+                "method": "نقداً",
+            },
+        )
+        app.create_record(
+            self.db_path,
+            "employee_transactions",
+            {
+                "date": "2026-12-12",
+                "employee": "سائق الشركة",
+                "type": "سلفة",
+                "amount": 400,
+                "month": "2026-12",
+                "method": "نقداً",
+            },
+        )
+        app.create_record(
+            self.db_path,
+            "invoices",
+            {
+                "invoice_no": "EMP-100",
+                "date": "2026-12-14",
+                "customer": "زبون الموظف",
+                "internal_employee": "سائق الشركة",
+                "qty": 3,
+                "unit_price": 500,
+            },
+        )
+
+        report = app.get_employee_report(
+            self.db_path,
+            "سائق الشركة",
+            "2026-12",
+        )
+        self.assertEqual(employee["name"], "سائق الشركة")
+        self.assertEqual(report["trips"], 3)
+        self.assertEqual(report["invoice_count"], 1)
+        self.assertEqual(report["salaries"], 3000)
+        self.assertEqual(report["advances"], 400)
+        self.assertEqual(report["net_paid"], 2600)
+
+    def test_employee_salaries_affect_operating_expenses_but_advances_do_not(self):
+        app.create_record(
+            self.db_path,
+            "employees",
+            {"name": "موظف المصاريف"},
+        )
+        app.create_record(
+            self.db_path,
+            "employee_transactions",
+            {
+                "date": "2026-12-16",
+                "employee": "موظف المصاريف",
+                "type": "راتب",
+                "amount": 3000,
+                "month": "2026-12",
+                "method": "نقداً",
+            },
+        )
+        app.create_record(
+            self.db_path,
+            "employee_transactions",
+            {
+                "date": "2026-12-16",
+                "employee": "موظف المصاريف",
+                "type": "سلفة",
+                "amount": 500,
+                "month": "2026-12",
+                "method": "نقداً",
+            },
+        )
+        summary = app.get_summary(
+            self.db_path,
+            "2026-12-01",
+            "2026-12-31",
+        )
+        self.assertEqual(summary["employee_costs"], 3000)
+
+    def test_employee_transaction_defaults_month_from_date(self):
+        app.create_record(
+            self.db_path,
+            "employees",
+            {"name": "موظف الشهر"},
+        )
+        transaction = app.create_record(
+            self.db_path,
+            "employee_transactions",
+            {
+                "date": "2026-12-16",
+                "employee": "موظف الشهر",
+                "type": "راتب",
+                "amount": 2500,
+                "month": "",
+                "method": "نقداً",
+            },
+        )
+        self.assertEqual(transaction["month"], "2026-12")
+
     def test_regions_can_be_created_edited_and_deleted(self):
         region = app.create_record(self.db_path, "regions", {"name": "نابلس"})
         updated = app.update_record(
@@ -393,6 +511,32 @@ class RecordTests(unittest.TestCase):
                     "security_rate": 10,
                 },
             )
+
+    def test_external_driver_invoice_cost_is_expense_even_before_or_after_payment(self):
+        invoice = app.create_record(
+            self.db_path,
+            "invoices",
+            {
+                "invoice_no": "EXT-EXPENSE-1",
+                "date": "2026-12-10",
+                "customer": "زبون",
+                "qty": 2,
+                "unit_price": 100,
+                "external_driver_enabled": "yes",
+                "external_driver": "سائق تكلفة",
+                "external_driver_rate": 75,
+                "external_driver_paid": 50,
+            },
+        )
+        summary = app.get_summary(
+            self.db_path,
+            "2026-12-01",
+            "2026-12-31",
+        )
+        self.assertEqual(invoice["amount"], 350)
+        self.assertEqual(summary["external_driver_costs"], 150)
+        app.delete_record(self.db_path, "invoices", invoice["id"])
+        self.assertEqual(app.get_summary(self.db_path)["external_driver_costs"], 0)
 
     def test_external_driver_payments_reduce_account_balance_and_cannot_overpay(self):
         invoice = app.create_record(

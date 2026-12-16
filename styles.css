@@ -219,4 +219,11 @@ td strong { color: var(--ink); font-weight: 600; }
   body.print-external-driver-account #external-driver-account-container { display: block !important; }
   body.print-external-driver-account .external-driver-account { border: 0; }
   body.print-external-driver-account .external-driver-payment-form { display: none !important; }
+  body.print-employee-report #employee-report-container { display: block !important; }
+  body.print-employee-report #app > .page-heading,
+  body.print-employee-report #app > .filters,
+  body.print-employee-report #app > .stats-grid,
+  body.print-employee-report .content-stack > :not(#employee-report-container) { display: none !important; }
+  body.print-employee-report .employee-report { border: 0; break-inside: avoid; }
+  body.print-employee-report .employee-print-page + .employee-print-page { break-before: page; }
 }

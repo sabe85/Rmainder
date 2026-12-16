@@ -11,6 +11,7 @@ const menu = [
   ["trucks", "الشاحنات", "▰"],
   ["checks", "الشيكات", "▣"],
   ["external_drivers", "السائقون الخارجيون", "♙"],
+  ["employees", "الموظفين والسلف", "♟"],
 ];
 const labels = {
   customers: "الزبائن", trucks: "الشاحنات", invoices: "الفواتير",
@@ -18,6 +19,7 @@ const labels = {
   expenses: "مصاريف أخرى", checks: "الشيكات",
   external_drivers: "السائقون الخارجيون", driver_payments: "دفعات السائقين",
   truck_usage_report: "تقرير الشاحنات", regions: "المناطق",
+  employees: "الموظفين والسلف", employee_transactions: "حركات الموظفين",
 };
 const today = new Date();
 const isoToday = localDate(today);
@@ -30,6 +32,7 @@ let toastTimer;
 let currentRecords = [];
 let currentSection = "";
 let invoiceSearchCustomers = [];
+let activeEmployeeMonth = isoToday.slice(0, 7);
 
 function localDate(value) {
   return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, "0")}-${String(value.getDate()).padStart(2, "0")}`;
@@ -172,7 +175,7 @@ async function renderDashboard() {
       ${statCard("المبالغ المقبوضة", `${money(totals.payments.total + summary.paid_on_invoices)} <small>₪</small>`, "⇩", "green", "دفعات ومدفوعات الفواتير")}
       ${statCard("المقبوض بالشيكات", `${money(summary.check_receipts)} <small>₪</small>`, "▣", "blue", "يستثني الشيكات الملغاة")}
       ${statCard("المتبقي على الزبائن", `${money(summary.outstanding)} <small>₪</small>`, "◷", "accent", "إجمالي ذمم الفواتير")}
-      ${statCard("مصاريف التشغيل", `${money(totals.expenses.total + totals.diesel.total + totals.repairs.total + summary.external_driver_costs)} <small>₪</small>`, "◈", "red", "سائقون خارجيون وسولار وصيانة ومصاريف أخرى")}
+      ${statCard("مصاريف التشغيل", `${money(totals.expenses.total + totals.diesel.total + totals.repairs.total + summary.external_driver_costs + summary.employee_costs)} <small>₪</small>`, "◈", "red", `رواتب مدفوعة ${money(summary.employee_costs)} ₪ · سائقون خارجيون وسولار وصيانة ومصاريف أخرى`)}
       ${statCard("عدد الزبائن", summary.customers, "♙", "blue", "حساب مسجل")}
       ${statCard("مصاريف السولار", `${money(totals.diesel.total)} <small>₪</small>`, "◈", "accent", `${totals.diesel.count} عملية تعبئة`)}
       ${statCard("التصليحات", `${money(totals.repairs.total)} <small>₪</small>`, "⚒", "red", `${totals.repairs.count} عملية صيانة`)}
@@ -210,16 +213,18 @@ async function renderInvoices() {
 }
 
 async function renderInvoiceForm() {
-  const [customers, trucks, invoices, regions, registeredDrivers] = await Promise.all([
+  const [customers, trucks, invoices, regions, registeredDrivers, employees] = await Promise.all([
     records("customers"),
     records("trucks"),
     records("invoices"),
     records("regions"),
     records("external_drivers"),
+    records("employees"),
   ]);
   const customerNames = customers.map(row => row.name);
   const truckNames = trucks.map(row => row.name);
   const externalDriverNames = registeredDrivers.map(row => row.name);
+  const employeeNames = employees.map(row => row.name);
   const editId = new URLSearchParams(location.hash.split("?")[1] || "").get("id");
   const editingInvoice = invoices.find(row => String(row.id) === editId);
   const regionNames = [...new Set([
@@ -236,6 +241,7 @@ async function renderInvoiceForm() {
             ${formField("customer", "الزبون", "select", { values: customerNames, required: true })}
             ${formField("date", "تاريخ الفاتورة", "date", { value: isoToday, required: true })}
             ${formField("truck", "الشاحنة", "select", { values: truckNames })}
+            ${formField("internal_employee", "اسم الموظف (سائق الشركة)", "select", { values: employeeNames, emptyLabel: employeeNames.length ? "اختر موظفاً" : "أضف موظفاً من شاشة الموظفين" })}
             ${formField("invoice_no", "رقم الفاتورة", "text", { placeholder: "يُنشأ تلقائياً إذا تركته فارغاً" })}
             ${formField("origin", "من وين", "select", { values: regionNames, emptyLabel: regionNames.length ? "اختر منطقة الانطلاق" : "أضف المناطق من شاشة الزبائن" })}
             ${formField("destination", "لوين", "select", { values: regionNames, emptyLabel: regionNames.length ? "اختر منطقة الوصول" : "أضف المناطق من شاشة الزبائن" })}
@@ -556,7 +562,7 @@ async function renderReports() {
   ]);
   const driverReport = driverResponse.report;
   const totals = summary.sections;
-  const expenseSum = totals.diesel.total + totals.repairs.total + totals.expenses.total + summary.external_driver_costs;
+  const expenseSum = totals.diesel.total + totals.repairs.total + totals.expenses.total + summary.external_driver_costs + summary.employee_costs;
   const income = totals.invoices.total;
   const net = income - expenseSum;
   const sections = [
@@ -566,6 +572,7 @@ async function renderReports() {
     ["التصليحات", totals.repairs.total, "#e26a62"],
     ["مصاريف أخرى", totals.expenses.total, "#77a7ca"],
     ["السائقون الخارجيون", summary.external_driver_costs, "#547f9f"],
+    ["رواتب الموظفين", summary.employee_costs, "#a56bc7"],
   ];
   const maximum = Math.max(...sections.map(([, value]) => Number(value)), 1);
   const reportMarkup = `${pageHeading("التقارير", "ملخص مالي مبسّط لأعمالك خلال الشهر الحالي.", `<button type="button" class="btn btn-secondary" data-print>طباعة / PDF</button><button type="button" class="btn btn-secondary" data-export="reports">تصدير Excel</button>`)}
@@ -580,9 +587,148 @@ async function renderReports() {
       <section class="card"><div class="card-header"><div><h3>تحليل الإيرادات والمصاريف</h3><p>مقارنة مبسطة حسب نوع العملية</p></div></div>
         <div class="report-bars">${sections.map(([title, value, color]) => `<div class="bar-row"><span>${title}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.max(1, Number(value) / maximum * 100)}%;background:${color}"></div></div><strong class="bar-value">${money(value)} ₪</strong></div>`).join("")}</div>
       </section>
-      <section class="card card-pad"><h3>ملخص الفترة</h3><p class="page-subtitle">عدد الفواتير: ${totals.invoices.count} · عدد الدفعات: ${totals.payments.count} · عدد عمليات السولار: ${totals.diesel.count} · التصليحات: ${totals.repairs.count} · المصروفات: ${totals.expenses.count} · أجور السائقين الخارجيين: ${money(summary.external_driver_costs)} ₪</p><div class="report-summary">إجمالي الفواتير <strong>${money(income)} ₪</strong> − مصاريف التشغيل <strong>${money(expenseSum)} ₪</strong> = صافي التشغيل <strong>${money(net)} ₪</strong></div></section>
+      <section class="card card-pad"><h3>ملخص الفترة</h3><p class="page-subtitle">عدد الفواتير: ${totals.invoices.count} · عدد الدفعات: ${totals.payments.count} · عدد عمليات السولار: ${totals.diesel.count} · التصليحات: ${totals.repairs.count} · المصروفات: ${totals.expenses.count} · أجور السائقين الخارجيين: ${money(summary.external_driver_costs)} ₪ · رواتب الموظفين: ${money(summary.employee_costs)} ₪</p><div class="report-summary">إجمالي الفواتير <strong>${money(income)} ₪</strong> − مصاريف التشغيل <strong>${money(expenseSum)} ₪</strong> = صافي التشغيل <strong>${money(net)} ₪</strong></div></section>
     </div>`;
   return `${reportMarkup}${externalDriverReportMarkup(driverReport)}`;
+}
+
+function employeeReportMarkup(report) {
+  const employee = report.employee;
+  const transactionRows = report.transactions.map(row =>
+    `<tr><td>${formatDate(row.date)}</td><td>${escapeHtml(row.month)}</td><td>${escapeHtml(row.type)}</td><td>${escapeHtml(row.method || "—")}</td><td>${amountCell(row.amount)}</td><td>${escapeHtml(row.note || "—")}</td></tr>`
+  );
+  const invoiceRows = report.invoices.map(invoice =>
+    `<tr><td>${escapeHtml(invoice.invoice_no || `#${invoice.id}`)}</td><td>${formatDate(invoice.date)}</td><td>${escapeHtml(invoice.customer || "—")}</td><td>${escapeHtml(invoice.origin || "—")} ← ${escapeHtml(invoice.destination || "—")}</td><td>${escapeHtml(invoice.truck || "—")}</td><td>${quantity(invoice.qty)}</td><td>${amountCell(invoice.amount)}</td></tr>`
+  );
+  const netLabel = report.net_paid < 0 ? "صافى الخصم والسلف" : "صافي المدفوع";
+  return `<section class="card employee-report employee-print-page">
+    <div class="card-header report-heading">
+      <div><span class="eyebrow">تقرير الموظف</span><h2>${escapeHtml(employee.name)}</h2><p>${escapeHtml(employee.position || "موظف")} · ${escapeHtml(employee.phone || "دون رقم هاتف")} · ${escapeHtml(report.month || "كل الأشهر")}</p></div>
+      <div class="heading-actions"><button type="button" class="btn btn-primary" data-print-employee>طباعة التقرير</button><button type="button" class="btn btn-secondary" data-close-employee-report>إغلاق</button></div>
+    </div>
+    <div class="stats-grid report-stats">
+      ${statCard("عدد النقلات", quantity(report.trips), "▤", "accent", `${report.invoice_count} فاتورة`)}
+      ${statCard("الرواتب المسددة", `${money(report.salaries)} <small>₪</small>`, "₪", "green")}
+      ${statCard("السلف", `${money(report.advances)} <small>₪</small>`, "⇩", "red")}
+      ${statCard(netLabel, `${money(Math.abs(report.net_paid))} <small>₪</small>`, "◷", report.net_paid < 0 ? "red" : "blue")}
+    </div>
+    ${tableCard("حركات العمل والرواتب والسلف", ["التاريخ", "الشهر", "النوع", "طريقة الدفع", "المبلغ", "ملاحظة"], transactionRows, "لا توجد حركات لهذا الموظف في الفترة المحددة.")}
+    ${tableCard("تفاصيل الفواتير والنقلات", ["رقم الفاتورة", "التاريخ", "الزبون", "المسار", "الشاحنة", "عدد النقلات", "إجمالي الفاتورة"], invoiceRows, "لا توجد نقلات مسجلة لهذا الموظف في الفترة المحددة.")}
+  </section>`;
+}
+
+async function showEmployeeReport(employeeName) {
+  const container = document.getElementById("employee-report-container");
+  if (!container) return;
+  container.innerHTML = `<section class="card loading">جارٍ إعداد تقرير الموظف…</section>`;
+  try {
+    const query = new URLSearchParams({ employee: employeeName, month: activeEmployeeMonth });
+    const { report } = await api(`/api/employee-report?${query}`);
+    container.innerHTML = employeeReportMarkup(report);
+    container.scrollIntoView({ behavior: "smooth", block: "start" });
+    container.querySelector("[data-close-employee-report]").addEventListener("click", () => {
+      container.innerHTML = "";
+    });
+    container.querySelector("[data-print-employee]").addEventListener("click", () => printEmployeeReport());
+  } catch (error) {
+    container.innerHTML = "";
+    toast(error.message, true);
+  }
+}
+
+function printEmployeeReport() {
+  document.body.classList.add("print-employee-report");
+  const cleanup = () => document.body.classList.remove("print-employee-report");
+  window.addEventListener("afterprint", cleanup, { once: true });
+  window.print();
+  setTimeout(cleanup, 1000);
+}
+
+async function printAllEmployeeReports() {
+  const container = document.getElementById("employee-report-container");
+  if (!container) return;
+  try {
+    const employees = await records("employees");
+    if (!employees.length) {
+      toast("لا يوجد موظفون مسجلون للطباعة.");
+      return;
+    }
+    container.innerHTML = `<section class="card loading">جارٍ إعداد تقارير الموظفين…</section>`;
+    const reports = await Promise.all(employees.map(async employee => {
+      const query = new URLSearchParams({ employee: employee.name, month: activeEmployeeMonth });
+      const { report } = await api(`/api/employee-report?${query}`);
+      return employeeReportMarkup(report);
+    }));
+    container.innerHTML = reports.join("");
+    document.body.classList.add("print-employee-report");
+    const cleanup = () => document.body.classList.remove("print-employee-report");
+    window.addEventListener("afterprint", cleanup, { once: true });
+    window.print();
+    setTimeout(cleanup, 1000);
+  } catch (error) {
+    toast(error.message, true);
+  }
+}
+
+async function renderEmployees() {
+  const [employees, transactions, invoices] = await Promise.all([
+    records("employees"),
+    records("employee_transactions"),
+    records("invoices"),
+  ]);
+  currentRecords = [...employees, ...transactions];
+  currentSection = "employees";
+  const monthlyTransactions = transactions.filter(row => row.month === activeEmployeeMonth);
+  const employeeRows = employees.map(row =>
+    `<tr><td><strong>${escapeHtml(row.name)}</strong></td><td>${escapeHtml(row.position || "—")}</td><td>${escapeHtml(row.phone || "—")}</td><td>${amountCell(row.monthly_salary)}</td><td>${escapeHtml(row.notes || "—")}</td><td class="print-action">${recordActions("employees", row.id, `<button type="button" class="btn btn-secondary btn-small" data-employee-report="${escapeHtml(row.name)}">التقرير</button>`)}</td></tr>`
+  );
+  const transactionRows = monthlyTransactions.map(row =>
+    `<tr><td>${formatDate(row.date)}</td><td><strong>${escapeHtml(row.employee)}</strong></td><td>${escapeHtml(row.type)}</td><td>${escapeHtml(row.method || "—")}</td><td>${amountCell(row.amount)}</td><td>${escapeHtml(row.note || "—")}</td><td class="print-action">${recordActions("employee_transactions", row.id)}</td></tr>`
+  );
+  const salaryTotal = monthlyTransactions.filter(row => row.type === "راتب").reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  const advanceTotal = monthlyTransactions.filter(row => row.type === "سلفة").reduce((sum, row) => sum + Number(row.amount || 0), 0);
+  const employeeOptions = employees.map(row => row.name);
+  return `${pageHeading("الموظفين والسلف", "تعريف الموظفين، دفعات الرواتب والسلف، وتقرير عمل وحركات كل موظف حسب الشهر.", `<button type="button" class="btn btn-secondary" data-print-employees-all>طباعة كل الموظفين / PDF</button>`)}
+    <form class="card filters" id="employee-month-filter">
+      <div class="field"><label for="employee-month-input">الشهر</label><input id="employee-month-input" type="month" value="${activeEmployeeMonth}"></div>
+      <button class="btn btn-secondary" type="submit">عرض الشهر</button>
+    </form>
+    <div class="stats-grid">
+      ${statCard("الموظفون", employees.length, "♟", "blue")}
+      ${statCard("الرواتب للشهر", `${money(salaryTotal)} <small>₪</small>`, "₪", "green")}
+      ${statCard("السلف للشهر", `${money(advanceTotal)} <small>₪</small>`, "⇩", "red")}
+      ${statCard("حركات الشهر", monthlyTransactions.length, "▤", "accent")}
+    </div>
+    <div class="content-stack">
+      <form class="card form-card" id="employee-form" data-section="employees">
+        <h3>إضافة موظف</h3>
+        <div class="form-grid">
+          ${formField("name", "اسم الموظف", "text", { required: true })}
+          ${formField("position", "المسمى الوظيفي", "text", { placeholder: "سائق شركة، مساعد،..." })}
+          ${formField("phone", "رقم الهاتف", "tel")}
+          ${formField("monthly_salary", "الراتب التعريفي الشهري (₪)", "number", { value: 0 })}
+          ${formField("notes", "ملاحظات", "textarea", { wide: true })}
+        </div>
+        <div class="button-row"><button class="btn btn-primary" type="submit">حفظ الموظف</button></div>
+      </form>
+      ${tableCard("الموظفون المسجلون", ["اسم الموظف", "المسمى", "الهاتف", "الراتب الشهري", "ملاحظات", "إجراء"], employeeRows, "لا يوجد موظفون مسجلون.")}
+      <form class="card form-card" id="employee-transaction-form" data-section="employee_transactions">
+        <h3>تسجيل راتب أو سلفة أو خصم</h3>
+        <p class="page-subtitle">مبلغ الحركة من نوع «راتب» هو الذي يُضاف إلى مصاريف التشغيل في تاريخ الحركة؛ الراتب التعريفي لا يدخل المصاريف تلقائياً.</p>
+        <div class="form-grid">
+          ${formField("date", "التاريخ", "date", { required: true, value: isoToday })}
+          ${formField("month", "شهر الحركة", "month", { required: true, value: activeEmployeeMonth })}
+          ${formField("employee", "الموظف", "select", { values: employeeOptions, required: true, emptyLabel: employeeOptions.length ? "اختر موظفاً" : "أضف موظفاً أولاً" })}
+          ${formField("type", "نوع الحركة", "select", { values: ["راتب", "سلفة", "خصم"], required: true, value: "راتب", empty: false })}
+          ${formField("amount", "المبلغ (₪)", "number", { required: true })}
+          ${formField("method", "طريقة الدفع", "select", { values: ["نقداً", "شيك", "حوالة"], value: "نقداً", empty: false })}
+          ${formField("note", "ملاحظة", "textarea", { wide: true })}
+        </div>
+        <div class="button-row"><button class="btn btn-primary" type="submit">حفظ الحركة</button></div>
+      </form>
+      ${tableCard(`حركات الشهر · ${activeEmployeeMonth}`, ["التاريخ", "الموظف", "النوع", "طريقة الدفع", "المبلغ", "ملاحظة", "إجراء"], transactionRows, "لا توجد حركات لهذا الشهر.", "")}
+      <div id="employee-report-container"></div>
+    </div>`;
 }
 
 async function renderExternalDrivers() {
@@ -641,14 +787,20 @@ function externalDriverAccountMarkup(account) {
   const invoiceRows = account.invoices.map(invoice =>
     `<tr><td>${escapeHtml(invoice.invoice_no || "—")}</td><td>${formatDate(invoice.date)}</td><td>${escapeHtml(invoice.customer || "—")}</td><td>${escapeHtml(invoice.origin || "—")}</td><td>${escapeHtml(invoice.destination || "—")}</td><td>${quantity(invoice.qty)}</td><td>${amountCell(invoice.driver_cost)}</td><td>${quantity(invoice.security_checks)}</td><td>${amountCell(invoice.security_cost)}</td><td>${amountCell(invoice.total_cost)}</td></tr>`
   );
-  const entries = account.entries.map(entry =>
-    `<tr><td>${formatDate(entry.date)}</td><td><span class="badge ${entry.type === "دفعة" ? "badge-warning" : ""}">${entry.type}</span></td><td>${escapeHtml(entry.reference || "—")}</td><td>${escapeHtml(entry.description || "—")}</td><td>${amountCell(entry.debit)}</td><td>${amountCell(entry.credit)}</td><td><strong class="${entry.balance ? "text-red" : "money"}">${money(entry.balance)} ₪</strong></td></tr>`
-  );
-  const paymentForm = account.balance > 0
+  const entries = account.entries.map(entry => {
+    const actions = entry.source === "driver_payment"
+      ? `<div class="table-actions"><button type="button" class="btn btn-secondary btn-small" data-edit-driver-payment="${entry.record_id}">تعديل</button><button type="button" class="btn btn-danger btn-small" data-delete-driver-payment="${entry.record_id}">حذف</button></div>`
+      : "—";
+    return `<tr><td>${formatDate(entry.date)}</td><td><span class="badge ${entry.type === "دفعة" ? "badge-warning" : ""}">${entry.type}</span></td><td>${escapeHtml(entry.reference || "—")}</td><td>${escapeHtml(entry.description || "—")}</td><td>${amountCell(entry.debit)}</td><td>${amountCell(entry.credit)}</td><td><strong class="${entry.balance ? "text-red" : "money"}">${money(entry.balance)} ₪</strong></td><td class="print-action">${actions}</td></tr>`;
+  });
+  const canAddPayment = account.balance > 0;
+  const hasDriverPayments = account.entries.some(entry => entry.source === "driver_payment");
+  const paymentForm = canAddPayment || hasDriverPayments
     ? `<form class="card form-card external-driver-payment-form" id="driver-payment-form">
         <h3>تسجيل دفعة للسائق</h3>
         <p class="page-subtitle">المتبقي قبل الدفعة: <strong>${money(account.balance)} ₪</strong></p>
         <input type="hidden" name="external_driver" value="${escapeHtml(account.name)}">
+          <input type="hidden" name="edit_driver_payment_id" value="">
         <div class="form-grid">
           ${formField("date", "تاريخ الدفعة", "date", { required: true, value: isoToday })}
           ${formField("amount", "مبلغ الدفعة (₪)", "number", { required: true, min: 0.01, step: 0.01 })}
@@ -670,7 +822,7 @@ function externalDriverAccountMarkup(account) {
       ${statCard("المتبقي من الحساب", `${money(account.balance)} <small>₪</small>`, "!", account.balance ? "red" : "green")}
     </div>
     ${tableCard("تفاصيل النقلات والمسارات", ["رقم الفاتورة", "التاريخ", "الزبون", "من", "إلى", "النقلات", "أجرة السائق", "الفحوص الأمنية", "تكلفة الفحوص", "إجمالي التكلفة"], invoiceRows, "لا توجد نقلات مسجلة لهذا السائق.")}
-    ${tableCard("كشف الحركات", ["التاريخ", "الحركة", "رقم الفاتورة / الطريقة", "التفاصيل", "مستحق", "مدفوع", "الرصيد بعد الحركة"], entries, "لا توجد حركات على هذا الحساب.")}
+    ${tableCard("كشف الحركات", ["التاريخ", "الحركة", "رقم الفاتورة / الطريقة", "التفاصيل", "مستحق", "مدفوع", "الرصيد بعد الحركة", "إجراء"], entries, "لا توجد حركات على هذا الحساب.")}
     ${paymentForm}
   </section>`;
 }
@@ -699,17 +851,57 @@ async function showExternalDriverAccount(driverName) {
       paymentForm.addEventListener("submit", async event => {
         event.preventDefault();
         const data = Object.fromEntries(new FormData(paymentForm).entries());
+        const editId = data.edit_driver_payment_id;
+        delete data.edit_driver_payment_id;
         try {
-          await api("/api/records", {
-            method: "POST",
-            body: JSON.stringify({ section: "driver_payments", data }),
+          await api(editId ? `/api/records?section=driver_payments&id=${encodeURIComponent(editId)}` : "/api/records", {
+            method: editId ? "PUT" : "POST",
+            body: JSON.stringify(editId ? { data } : { section: "driver_payments", data }),
           });
-          toast("تم تسجيل دفعة السائق وتحديث رصيده.");
+          toast(editId ? "تم تعديل دفعة السائق وتحديث رصيده." : "تم تسجيل دفعة السائق وتحديث رصيده.");
           await render();
           await showExternalDriverAccount(driverName);
         } catch (error) { toast(error.message, true); }
       });
     }
+    container.querySelectorAll("[data-edit-driver-payment]").forEach(button => {
+      button.addEventListener("click", async () => {
+        try {
+          const { record } = await api(`/api/records?section=driver_payments&id=${encodeURIComponent(button.dataset.editDriverPayment)}`);
+          const form = container.querySelector("#driver-payment-form");
+          if (!form) return;
+          form.elements.namedItem("edit_driver_payment_id").value = record.id;
+          form.elements.namedItem("date").value = record.date || isoToday;
+          form.elements.namedItem("amount").value = record.amount || 0;
+          form.elements.namedItem("amount").max = String(account.balance + Number(record.amount || 0));
+          form.elements.namedItem("method").value = record.method || "نقداً";
+          form.elements.namedItem("note").value = record.note || "";
+          form.querySelector("h3").textContent = "تعديل دفعة السائق";
+          form.querySelector('[type="submit"]').textContent = "حفظ التعديل";
+          if (!form.querySelector("[data-cancel-driver-payment-edit]")) {
+            const cancel = document.createElement("button");
+            cancel.type = "button";
+            cancel.className = "btn btn-secondary";
+            cancel.dataset.cancelDriverPaymentEdit = "";
+            cancel.textContent = "إلغاء التعديل";
+            cancel.addEventListener("click", () => showExternalDriverAccount(driverName));
+            form.querySelector(".button-row").append(cancel);
+          }
+          form.scrollIntoView({ behavior: "smooth", block: "start" });
+        } catch (error) { toast(error.message, true); }
+      });
+    });
+    container.querySelectorAll("[data-delete-driver-payment]").forEach(button => {
+      button.addEventListener("click", async () => {
+        if (!confirm("هل تريد حذف دفعة السائق؟ سيعود المبلغ إلى رصيد السائق.")) return;
+        try {
+          await api(`/api/records?section=driver_payments&id=${encodeURIComponent(button.dataset.deleteDriverPayment)}`, { method: "DELETE" });
+          toast("تم حذف دفعة السائق وتحديث الرصيد.");
+          await render();
+          await showExternalDriverAccount(driverName);
+        } catch (error) { toast(error.message, true); }
+      });
+    });
   } catch (error) {
     container.innerHTML = "";
     toast(error.message, true);
@@ -733,6 +925,7 @@ async function render() {
     else if (page === "new_invoice") html = await renderInvoiceForm();
     else if (page === "reports") html = await renderReports();
     else if (page === "external_drivers") html = await renderExternalDrivers();
+    else if (page === "employees") html = await renderEmployees();
     else html = await renderSection(page);
     if (sequence !== renderSequence) return;
     app.innerHTML = html;
@@ -920,6 +1113,9 @@ async function bindInvoiceEdit() {
 }
 function bindPage() {
   bindDateFilter();
+  document.querySelectorAll("[data-print-employees-all]").forEach(button => {
+    button.addEventListener("click", printAllEmployeeReports);
+  });
   const invoiceSearch = document.getElementById("invoice-search-input");
   if (invoiceSearch) invoiceSearch.addEventListener("input", () => {
     const query = invoiceSearch.value.trim().toLocaleLowerCase();
@@ -972,6 +1168,15 @@ function bindPage() {
   });
   document.querySelectorAll("[data-driver-account]").forEach(button => button.addEventListener("click", () => {
     showExternalDriverAccount(button.dataset.driverAccount);
+  }));
+  const employeeMonthForm = document.getElementById("employee-month-filter");
+  if (employeeMonthForm) employeeMonthForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    activeEmployeeMonth = document.getElementById("employee-month-input").value;
+    await render();
+  });
+  document.querySelectorAll("[data-employee-report]").forEach(button => button.addEventListener("click", () => {
+    showEmployeeReport(button.dataset.employeeReport);
   }));
   const recordForms = [...document.querySelectorAll("form[data-section]")];
   for (const recordForm of recordForms) {
@@ -1137,6 +1342,10 @@ async function exportCsv(section) {
         السائق: driver.name,
         ...invoice,
       }))),
+    });
+    groups.push({
+      name: "حركات الموظفين",
+      records: await records("employee_transactions", activeFrom, activeTo),
     });
     data = groups.flatMap(group => group.records.map(record => ({ القسم: group.name, ...record })));
   }

@@ -20,8 +20,11 @@ FIELDS = {
     "trucks": {"name", "plate", "notes"},
     "external_drivers": {"name", "phone", "notes"},
     "regions": {"name"},
+    "employees": {"name", "phone", "position", "monthly_salary", "notes"},
+    "employee_transactions": {"date", "employee", "type", "amount", "month", "method", "note"},
     "invoices": {
         "invoice_no", "date", "customer", "truck", "origin", "destination",
+        "internal_employee",
         "cargo", "qty", "unit_price", "discount", "paid", "container",
         "container_enabled", "container_size", "external_driver_enabled",
         "external_driver", "external_driver_rate", "external_driver_paid", "security_enabled",
@@ -47,6 +50,8 @@ REQUIRED = {
     "trucks": {"name"},
     "external_drivers": {"name"},
     "regions": {"name"},
+    "employees": {"name"},
+    "employee_transactions": {"employee", "type", "amount"},
     "invoices": {"customer", "qty", "unit_price"},
     "payments": {"customer", "amount"},
     "driver_payments": {"external_driver", "amount"},
@@ -63,12 +68,14 @@ TEXT_FIELDS = {
     "external_driver_enabled", "external_driver", "security_enabled",
     "category", "due_date", "status", "invoice_no",
     "payment_enabled",
+    "internal_employee", "employee", "position", "type", "month",
 }
 NUMERIC_FIELDS = {
     "amount", "qty", "unit_price", "discount", "paid", "liters",
     "external_driver_rate",
     "external_driver_paid", "security_checks_per_trip", "security_rate",
     "invoice_id", "payment_id", "cash_paid", "check_paid",
+    "monthly_salary",
 }
 STATUS_VALUES = {"معلق", "مصروف", "ملغي"}
 
@@ -148,6 +155,22 @@ def normalize_record(section, data):
         elif key in TEXT_FIELDS:
             result[key] = str(value or "").strip()[:500]
 
+    if section == "employee_transactions":
+        transaction_date = str(result.get("date") or data.get("date") or date.today().isoformat()).strip()
+        try:
+            date.fromisoformat(transaction_date)
+        except ValueError:
+            raise ValueError("صيغة التاريخ غير صحيحة.")
+        result["date"] = transaction_date
+        month = str(result.get("month") or "").strip()
+        if not month:
+            month = transaction_date[:7]
+        try:
+            date.fromisoformat(f"{month}-01")
+        except ValueError:
+            raise ValueError("صيغة الشهر غير صحيحة.")
+        result["month"] = month
+
     missing = [key for key in REQUIRED[section] if result.get(key) in ("", None, 0, 0.0)]
     if missing:
         raise ValueError("يرجى تعبئة الحقول المطلوبة.")
@@ -184,6 +207,12 @@ def normalize_record(section, data):
                     date.fromisoformat(result["check_due_date"])
                 except ValueError:
                     raise ValueError("صيغة تاريخ استحقاق الشيك غير صحيحة.")
+    if section == "employee_transactions":
+        if result["type"] not in {"راتب", "سلفة", "خصم"}:
+            raise ValueError("نوع حركة الموظف غير صحيحة.")
+        result["method"] = result.get("method") or "نقداً"
+        if result["method"] not in {"نقداً", "شيك", "حوالة"}:
+            raise ValueError("طريقة دفع الرواتب غير صحيحة.")
         else:
             result["check_no"] = ""
             result["check_due_date"] = ""
@@ -434,9 +463,13 @@ def sync_payment_check(connection, payment_id, payment):
 def create_record(db_path, section, data):
     payload, amount = normalize_record(section, data)
     with connect(db_path) as connection:
-        if section in {"external_drivers", "regions"}:
+        if section in {"external_drivers", "regions", "employees"}:
             connection.execute("BEGIN IMMEDIATE")
             ensure_unique_reference_name(connection, section, payload["name"])
+        if section == "employee_transactions":
+            ensure_employee_exists(connection, payload["employee"])
+        if section == "invoices" and payload.get("internal_employee"):
+            ensure_employee_exists(connection, payload["internal_employee"])
         if section == "driver_payments":
             connection.execute("BEGIN IMMEDIATE")
             validate_driver_payment(connection, payload, amount)
@@ -485,9 +518,26 @@ def ensure_unique_reference_name(connection, section, name, exclude_id=None):
             continue
         existing_name = json.loads(row["payload"]).get("name", "")
         if existing_name.casefold() == normalized_name:
-            label = "اسم السائق" if section == "external_drivers" else "اسم المنطقة"
+            if section == "external_drivers":
+                label = "اسم السائق"
+            elif section == "employees":
+                label = "اسم الموظف"
+            else:
+                label = "اسم المنطقة"
             raise ValueError(f"{label} مسجل من قبل.")
 
+
+def ensure_employee_exists(connection, employee_name):
+    employee_name = str(employee_name or "").strip()
+    if not employee_name:
+        raise ValueError("اختر موظفاً مسجلاً.")
+    for row in connection.execute(
+        "SELECT payload FROM records WHERE section = 'employees'"
+    ).fetchall():
+        employee = json.loads(row["payload"])
+        if employee.get("name") == employee_name:
+            return
+    raise ValueError("الموظف غير مسجل. أضفه أولاً من شاشة الموظفين.")
 
 def validate_linked_payment(connection, payload, amount, exclude_id=None):
     invoice = None
@@ -593,7 +643,7 @@ def get_record(db_path, section, record_id):
 def update_record(db_path, section, record_id, data):
     payload, amount = normalize_record(section, data)
     with connect(db_path) as connection:
-        if section in {"invoices", "driver_payments", "payments", "checks", "external_drivers", "regions"}:
+        if section in {"invoices", "driver_payments", "payments", "checks", "external_drivers", "regions", "employees", "employee_transactions"}:
             connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
             "SELECT payload FROM records WHERE section = ? AND id = ?",
@@ -602,8 +652,12 @@ def update_record(db_path, section, record_id, data):
         if not existing:
             return None
         old_payload = json.loads(existing["payload"])
-        if section in {"external_drivers", "regions"}:
+        if section in {"external_drivers", "regions", "employees"}:
             ensure_unique_reference_name(connection, section, payload["name"], record_id)
+        if section == "employee_transactions":
+            ensure_employee_exists(connection, payload["employee"])
+        if section == "invoices" and payload.get("internal_employee"):
+            ensure_employee_exists(connection, payload["internal_employee"])
         if section == "external_drivers" and old_payload.get("name") != payload.get("name"):
             for linked_section in ("invoices", "driver_payments"):
                 linked_rows = connection.execute(
@@ -614,6 +668,25 @@ def update_record(db_path, section, record_id, data):
                     linked_payload = json.loads(linked_row["payload"])
                     if linked_payload.get("external_driver") == old_payload["name"]:
                         linked_payload["external_driver"] = payload["name"]
+                        connection.execute(
+                            "UPDATE records SET payload = ? WHERE section = ? AND id = ?",
+                            (
+                                json.dumps(linked_payload, ensure_ascii=False),
+                                linked_section,
+                                linked_row["id"],
+                            ),
+                        )
+        if section == "employees" and old_payload.get("name") != payload.get("name"):
+            for linked_section in ("invoices", "employee_transactions"):
+                linked_rows = connection.execute(
+                    "SELECT id, payload FROM records WHERE section = ?",
+                    (linked_section,),
+                ).fetchall()
+                for linked_row in linked_rows:
+                    linked_payload = json.loads(linked_row["payload"])
+                    key = "internal_employee" if linked_section == "invoices" else "employee"
+                    if linked_payload.get(key) == old_payload["name"]:
+                        linked_payload[key] = payload["name"]
                         connection.execute(
                             "UPDATE records SET payload = ? WHERE section = ? AND id = ?",
                             (
@@ -968,12 +1041,18 @@ def get_summary(db_path, start="", end=""):
         for invoice in invoice_payloads
     )
     external_driver_costs = get_external_driver_report(db_path, start, end)["total_cost"]
+    employee_costs = sum(
+        float(row.get("amount", 0) or 0)
+        for row in list_records(db_path, "employee_transactions", start, end)
+        if row.get("type") == "راتب"
+    )
     return {
         "sections": totals,
         "outstanding": round(outstanding, 2),
         "paid_on_invoices": round(paid_on_invoices, 2),
         "check_receipts": round(check_receipts or 0, 2),
         "external_driver_costs": external_driver_costs,
+        "employee_costs": round(employee_costs, 2),
         "customers": customers,
     }
 
@@ -1020,6 +1099,57 @@ def get_customer_report(db_path, customer_name):
         "outstanding": round(outstanding, 2),
         "unapplied_payments": round(unapplied_payments, 2),
         "linked_payments": round(linked_payments, 2),
+    }
+
+
+def get_employee_report(db_path, employee_name, month=""):
+    employee_name = str(employee_name or "").strip()
+    if not employee_name:
+        raise ValueError("اختر موظفاً.")
+    if month:
+        try:
+            date.fromisoformat(f"{month}-01")
+        except ValueError:
+            raise ValueError("صيغة الشهر غير صحيحة.")
+
+    employee = next(
+        (row for row in list_records(db_path, "employees") if row["name"] == employee_name),
+        {"name": employee_name, "phone": "", "position": "", "monthly_salary": 0, "notes": ""},
+    )
+    transactions = [
+        row for row in list_records(db_path, "employee_transactions")
+        if row.get("employee") == employee_name
+        and (not month or row.get("month") == month)
+    ]
+    salaries = sum(
+        float(row.get("amount", 0) or 0)
+        for row in transactions if row.get("type") == "راتب"
+    )
+    advances = sum(
+        float(row.get("amount", 0) or 0)
+        for row in transactions if row.get("type") == "سلفة"
+    )
+    deductions = sum(
+        float(row.get("amount", 0) or 0)
+        for row in transactions if row.get("type") == "خصم"
+    )
+    invoices = [
+        row for row in list_records(db_path, "invoices")
+        if row.get("internal_employee") == employee_name
+        and (not month or str(row.get("date", ""))[:7] == month)
+    ]
+    trips = sum(float(row.get("qty", 0) or 0) for row in invoices)
+    return {
+        "employee": employee,
+        "month": month,
+        "transactions": transactions,
+        "invoices": invoices,
+        "invoice_count": len(invoices),
+        "trips": round(trips, 2),
+        "salaries": round(salaries, 2),
+        "advances": round(advances, 2),
+        "deductions": round(deductions, 2),
+        "net_paid": round(salaries - advances - deductions, 2),
     }
 
 
@@ -1237,6 +1367,8 @@ def get_external_driver_account(db_path, driver_name):
                 "debit": 0,
                 "credit": invoice_payment,
                 "sort_order": 1,
+                "source": "invoice",
+                "record_id": invoice["id"],
             })
     for payment in list_records(db_path, "driver_payments"):
         if payment.get("external_driver") == driver_name:
@@ -1249,6 +1381,8 @@ def get_external_driver_account(db_path, driver_name):
                 "debit": 0,
                 "credit": float(payment.get("amount", 0) or 0),
                 "sort_order": 2,
+                "source": "driver_payment",
+                "record_id": payment["id"],
             })
     entries.sort(key=lambda entry: (entry["date"], entry["sort_order"], entry["id"]))
     running_balance = Decimal("0")
@@ -1323,6 +1457,17 @@ class Handler(BaseHTTPRequestHandler):
                 report = get_customer_report(
                     DB_PATH,
                     query.get("customer", [""])[0],
+                )
+                return self.send_json(200, {"report": report})
+            except ValueError as error:
+                return self.send_json(400, {"error": str(error)})
+        if parsed.path == "/api/employee-report":
+            query = parse_qs(parsed.query)
+            try:
+                report = get_employee_report(
+                    DB_PATH,
+                    query.get("employee", [""])[0],
+                    query.get("month", [""])[0],
                 )
                 return self.send_json(200, {"report": report})
             except ValueError as error:
