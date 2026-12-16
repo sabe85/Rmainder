@@ -1,9 +1,6 @@
 import json
 import os
 import sqlite3
-import ssl
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -14,7 +11,6 @@ from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("FLEET_DB", ROOT / "data" / "fleet.db"))
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 HOST = os.environ.get("HOST") or ("0.0.0.0" if "PORT" in os.environ else "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8765"))
 MONEY = Decimal("0.01")
@@ -27,11 +23,11 @@ FIELDS = {
     "invoices": {
         "invoice_no", "date", "customer", "truck", "origin", "destination",
         "cargo", "qty", "unit_price", "discount", "paid", "container",
-        "container_enabled", "container_size", "shikof_enabled", "shikof_price",
-        "rampa_enabled", "rampa_price", "external_driver_enabled",
+        "container_enabled", "container_size", "external_driver_enabled",
         "external_driver", "external_driver_rate", "external_driver_paid", "security_enabled",
         "security_checks_per_trip", "security_rate", "payment_method", "check_no",
         "check_due_date", "check_status", "check_note", "note",
+        "payment_enabled", "cash_paid", "check_paid",
     },
     "payments": {
         "date", "customer", "invoice_no", "amount", "method", "note",
@@ -63,238 +59,48 @@ TEXT_FIELDS = {
     "name", "phone", "city", "notes", "invoice_no", "date", "customer", "truck",
     "origin", "destination", "cargo", "container", "note", "method", "station",
     "payment_method", "check_no", "check_due_date", "check_status", "check_note",
-    "container_enabled", "container_size", "shikof_enabled", "rampa_enabled",
+    "container_enabled", "container_size",
     "external_driver_enabled", "external_driver", "security_enabled",
-    "category", "due_date", "status",
+    "category", "due_date", "status", "invoice_no",
+    "payment_enabled",
 }
 NUMERIC_FIELDS = {
     "amount", "qty", "unit_price", "discount", "paid", "liters",
-    "shikof_price", "rampa_price", "external_driver_rate",
+    "external_driver_rate",
     "external_driver_paid", "security_checks_per_trip", "security_rate",
-    "invoice_id", "payment_id",
+    "invoice_id", "payment_id", "cash_paid", "check_paid",
 }
 STATUS_VALUES = {"معلق", "مصروف", "ملغي"}
 
 
-class _Row(dict):
-    def __init__(self, mapping):
-        super().__init__(mapping)
-        self._values = list(mapping.values())
-
-    def __getitem__(self, key):
-        if isinstance(key, int):
-            return self._values[key]
-        return super().__getitem__(key)
-
-
-def _qmark_to_dollar(sql):
-    out = []
-    in_single = False
-    in_double = False
-    idx = 0
-    i = 0
-    while i < len(sql):
-        ch = sql[i]
-        if ch == "'" and not in_double:
-            if in_single and i + 1 < len(sql) and sql[i + 1] == "'":
-                out.append("''")
-                i += 2
-                continue
-            in_single = not in_single
-            out.append(ch)
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-            out.append(ch)
-        elif ch == "?" and not in_single and not in_double:
-            idx += 1
-            out.append(f"${idx}")
-        else:
-            out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-class _NeonHttpCursor:
-    def __init__(self, endpoint, conn_str, ssl_ctx):
-        self._endpoint = endpoint
-        self._conn_str = conn_str
-        self._ssl_ctx = ssl_ctx
-        self._rows = []
-        self._lastrowid = None
-        self.rowcount = -1
-
-    def _post_sql(self, sql, params=()):
-        pg_sql = _qmark_to_dollar(sql.strip())
-        upper_sql = pg_sql.lstrip().upper()
-        appended_returning = False
-        if upper_sql.startswith("INSERT INTO ") and " RETURNING " not in f" {upper_sql} ":
-            pg_sql = f"{pg_sql} RETURNING id"
-            appended_returning = True
-
-        payload = json.dumps(
-            {"query": pg_sql, "params": list(params or ())},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            self._endpoint,
-            data=payload,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "Neon-Connection-String": self._conn_str,
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, context=self._ssl_ctx, timeout=30) as resp:
-                raw_body = resp.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Neon SQL HTTP error ({exc.code}): {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Neon SQL connection failed: {exc.reason}") from exc
-
-        data = json.loads(raw_body) if raw_body else {}
-        if isinstance(data, dict) and data.get("message") and "rows" not in data:
-            raise RuntimeError(f"Neon SQL error: {data['message']}")
-
-        rows_raw = data.get("rows") if isinstance(data, dict) else data
-        if not isinstance(rows_raw, list):
-            rows_raw = []
-
-        rc = data.get("rowCount") if isinstance(data, dict) else None
-        if rc is None and isinstance(data, dict):
-            rc = data.get("row_count")
-        self.rowcount = int(rc) if isinstance(rc, int) else len(rows_raw)
-
-        parsed_rows = []
-        for item in rows_raw:
-            if isinstance(item, dict):
-                parsed_rows.append(_Row(item))
-            elif isinstance(item, list):
-                fields = data.get("fields", []) if isinstance(data, dict) else []
-                mapping = {
-                    (fields[i].get("name") if i < len(fields) and isinstance(fields[i], dict) else f"col_{i}"): val
-                    for i, val in enumerate(item)
-                }
-                row_obj = _Row(mapping)
-                row_obj._values = list(item)
-                parsed_rows.append(row_obj)
-
-        if appended_returning and parsed_rows:
-            first = parsed_rows[0]
-            self._lastrowid = first["id"] if "id" in first else first[0]
-            self._rows = []
-        else:
-            self._lastrowid = None
-            self._rows = parsed_rows
-
-    def execute(self, sql, params=()):
-        stripped = sql.strip().upper()
-        if stripped.startswith("BEGIN"):
-            self._rows = []
-            self.rowcount = 0
-            return self
-        self._post_sql(sql, params)
-        return self
-
-    def executemany(self, sql, seq_of_params):
-        for params in seq_of_params:
-            self._post_sql(sql, params)
-        return self
-
-    def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-    def fetchall(self):
-        return list(self._rows)
-
-    @property
-    def lastrowid(self):
-        return self._lastrowid
-
-    def __iter__(self):
-        return iter(self._rows)
-
-
-class _NeonHttpConnection:
-    def __init__(self, database_url):
-        parsed = urlparse(database_url)
-        host = parsed.hostname
-        if not host:
-            raise ValueError("رابط DATABASE_URL غير صالح.")
-        self._endpoint = f"https://{host}/sql"
-        self._conn_str = database_url
-        self._ssl_ctx = ssl.create_default_context()
-
-    def cursor(self):
-        return _NeonHttpCursor(self._endpoint, self._conn_str, self._ssl_ctx)
-
-    def execute(self, sql, params=()):
-        cur = self.cursor()
-        return cur.execute(sql, params)
-
-    def executemany(self, sql, seq_of_params):
-        cur = self.cursor()
-        return cur.executemany(sql, seq_of_params)
-
-    def commit(self):
-        return None
-
-    def close(self):
-        return None
-
-
 @contextmanager
 def connect(db_path=DB_PATH):
-    if DATABASE_URL:
-        connection = _NeonHttpConnection(DATABASE_URL)
-        try:
-            yield connection
-            connection.commit()
-        finally:
-            connection.close()
-    else:
-        db_path = Path(db_path)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(str(db_path))
-        connection.row_factory = sqlite3.Row
-        try:
-            yield connection
-            connection.commit()
-        finally:
-            connection.close()
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(str(db_path))
+    connection.row_factory = sqlite3.Row
+    try:
+        yield connection
+        connection.commit()
+    finally:
+        connection.close()
 
 
 def init_db(db_path=DB_PATH, demo=True):
     with connect(db_path) as connection:
-        if DATABASE_URL:
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS records (
-                    id SERIAL PRIMARY KEY,
-                    section TEXT NOT NULL,
-                    record_date TEXT NOT NULL,
-                    amount DOUBLE PRECISION NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT '',
-                    customer TEXT NOT NULL DEFAULT '',
-                    truck TEXT NOT NULL DEFAULT '',
-                    payload TEXT NOT NULL,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP::text
-                )"""
-            )
-        else:
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS records (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    section TEXT NOT NULL,
-                    record_date TEXT NOT NULL,
-                    amount REAL NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT '',
-                    customer TEXT NOT NULL DEFAULT '',
-                    truck TEXT NOT NULL DEFAULT '',
-                    payload TEXT NOT NULL,
-                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )"""
-            )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                section TEXT NOT NULL,
+                record_date TEXT NOT NULL,
+                amount REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                customer TEXT NOT NULL DEFAULT '',
+                truck TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_section_date ON records(section, record_date)"
         )
@@ -385,11 +191,32 @@ def normalize_record(section, data):
             result["check_note"] = ""
 
     if section == "invoices":
+        payment_enabled = str(data.get("payment_enabled", "")).lower() in {"yes", "on", "true", "1"}
+        if "payment_enabled" not in data:
+            payment_enabled = bool(
+                Decimal(str(result.get("paid", 0) or 0)) > 0
+                or str(data.get("payment_method", "")).lower() in {"شيك", "نقداً وشيك"}
+            )
         result["payment_method"] = result.get("payment_method") or "نقداً"
-        if result["payment_method"] not in {"نقداً", "شيك"}:
+        if not payment_enabled:
+            result["paid"] = 0
+            result["cash_paid"] = 0
+            result["check_paid"] = 0
+            result["payment_method"] = "نقداً"
+        if result["payment_method"] not in {"نقداً", "شيك", "نقداً وشيك"}:
             raise ValueError("طريقة الدفع غير صحيحة.")
-        if result["payment_method"] == "شيك":
-            if result["paid"] <= 0:
+        if result["payment_method"] == "نقداً وشيك":
+            result["check_paid"] = float(decimal_value(result.get("check_paid", 0), "مبلغ الشيك"))
+            result["cash_paid"] = float(decimal_value(result.get("cash_paid", 0), "المبلغ النقدي"))
+            result["paid"] = result["check_paid"] + result["cash_paid"]
+        elif result["payment_method"] == "شيك":
+            result["check_paid"] = result["paid"]
+            result["cash_paid"] = 0
+        else:
+            result["check_paid"] = 0
+            result["cash_paid"] = result["paid"]
+        if result["payment_method"] in {"شيك", "نقداً وشيك"}:
+            if result["check_paid"] <= 0:
                 raise ValueError("أدخل مبلغ الشيك المدفوع.")
             if not result.get("check_no"):
                 raise ValueError("أدخل رقم الشيك.")
@@ -407,12 +234,12 @@ def normalize_record(section, data):
             result["check_status"] = ""
             result["check_note"] = ""
         for toggle in (
-            "container_enabled", "shikof_enabled", "rampa_enabled",
-            "external_driver_enabled", "security_enabled",
+            "container_enabled",
+            "external_driver_enabled", "security_enabled", "payment_enabled",
         ):
             result[toggle] = "yes" if str(data.get(toggle, "")).lower() in {"yes", "on", "true", "1"} else ""
-        if result["container_enabled"] and result.get("container_size") not in {"20 قدم", "40 قدم"}:
-            raise ValueError("اختر حجم الحاوية: 20 أو 40 قدم.")
+        if result["container_enabled"] and result.get("container_size") not in {"20 قدم", "40 قدم", "20X20"}:
+            raise ValueError("اختر حجم الحاوية: 20 قدم، 40 قدم، أو 20X20.")
         if result["external_driver_enabled"]:
             if not result.get("external_driver"):
                 raise ValueError("أدخل اسم السائق الخارجي.")
@@ -433,18 +260,11 @@ def normalize_record(section, data):
         else:
             result["security_checks_per_trip"] = 0
             result["security_rate"] = 0
-        for toggle, price_field, label in (
-            ("shikof_enabled", "shikof_price", "الشيكوف"),
-            ("rampa_enabled", "rampa_price", "الرامبا"),
-        ):
-            if result[toggle] and data.get(price_field) in (None, ""):
-                raise ValueError(f"أدخل سعر {label}.")
         qty = Decimal(str(result["qty"]))
         unit_price = Decimal(str(result["unit_price"]))
         discount = Decimal(str(result.get("discount", 0)))
         paid = Decimal(str(result.get("paid", 0)))
-        fees = Decimal(str(result.get("shikof_price", 0))) if result["shikof_enabled"] else Decimal("0")
-        fees += Decimal(str(result.get("rampa_price", 0))) if result["rampa_enabled"] else Decimal("0")
+        fees = Decimal("0")
         if result["external_driver_enabled"]:
             fees += Decimal(str(result["external_driver_rate"])) * qty
         if result["security_enabled"]:
@@ -524,6 +344,11 @@ def find_payment_check(connection, payment_id):
 
 
 def build_invoice_check(invoice_id, invoice):
+    check_amount = (
+        float(invoice.get("check_paid", 0) or 0)
+        if invoice.get("payment_method") == "نقداً وشيك"
+        else float(invoice.get("paid", 0) or 0)
+    )
     return normalize_record(
         "checks",
         {
@@ -531,7 +356,7 @@ def build_invoice_check(invoice_id, invoice):
             "customer": invoice["customer"],
             "check_no": invoice["check_no"],
             "due_date": invoice.get("check_due_date", ""),
-            "amount": invoice["paid"],
+            "amount": check_amount,
             "status": invoice.get("check_status") or "معلق",
             "note": invoice.get("check_note", ""),
             "invoice_no": invoice.get("invoice_no", ""),
@@ -635,7 +460,7 @@ def create_record(db_path, section, data):
             ),
         )
         record_id = cursor.lastrowid
-        if section == "invoices" and payload["payment_method"] == "شيك":
+        if section == "invoices" and payload["payment_method"] in {"شيك", "نقداً وشيك"}:
             sync_invoice_check(connection, record_id, payload)
         if section == "payments" and payload["method"] == "شيك":
             sync_payment_check(connection, record_id, payload)
@@ -823,8 +648,22 @@ def update_record(db_path, section, record_id, data):
                 if other_payments + payload["amount"] > float(invoice.get("amount", 0)):
                     raise ValueError("قيمة الشيك تتجاوز المتبقي على الفاتورة.")
                 invoice.update({
-                    "paid": payload["amount"],
-                    "payment_method": "شيك",
+                    "cash_paid": (
+                        float(invoice.get("cash_paid", 0) or 0)
+                        if invoice.get("payment_method") == "نقداً وشيك"
+                        else 0
+                    ),
+                    "check_paid": payload["amount"],
+                    "paid": (
+                        float(invoice.get("cash_paid", 0) or 0) + payload["amount"]
+                        if invoice.get("payment_method") == "نقداً وشيك"
+                        else payload["amount"]
+                    ),
+                    "payment_method": (
+                        "نقداً وشيك"
+                        if invoice.get("payment_method") == "نقداً وشيك"
+                        else "شيك"
+                    ),
                     "check_no": payload["check_no"],
                     "check_due_date": payload["due_date"],
                     "check_status": payload["status"],
@@ -875,7 +714,7 @@ def update_record(db_path, section, record_id, data):
                 )
         if section == "invoices":
             linked_check = find_invoice_check(connection, record_id)
-            if linked_check and payload["payment_method"] != "شيك":
+            if linked_check and payload["payment_method"] not in {"شيك", "نقداً وشيك"}:
                 raise ValueError("احذف الشيك المرتبط من قائمة الشيكات قبل تغيير طريقة الدفع.")
             old_driver = (
                 old_payload.get("external_driver", "")
@@ -939,7 +778,7 @@ def update_record(db_path, section, record_id, data):
                 record_id,
             ),
         )
-        if section == "invoices" and payload["payment_method"] == "شيك":
+        if section == "invoices" and payload["payment_method"] in {"شيك", "نقداً وشيك"}:
             sync_invoice_check(connection, record_id, payload)
         if section == "payments":
             sync_payment_check(connection, record_id, payload)
@@ -1003,8 +842,14 @@ def delete_record(db_path, section, record_id):
                     ).fetchone()
                     if invoice_row:
                         invoice = json.loads(invoice_row["payload"])
+                        cash_paid = (
+                            float(invoice.get("cash_paid", 0) or 0)
+                            if invoice.get("payment_method") == "نقداً وشيك"
+                            else 0
+                        )
                         invoice.update({
-                            "paid": 0,
+                            "paid": cash_paid,
+                            "check_paid": 0,
                             "payment_method": "نقداً",
                             "check_no": "",
                             "check_due_date": "",
@@ -1192,19 +1037,16 @@ def get_truck_usage_report(db_path, start="", end=""):
 
     def get_truck(name):
         name = str(name or "").strip()
-        return trucks.setdefault(
-            name,
-            {
-                "name": name or "غير محددة",
-                "diesel_liters": Decimal("0"),
-                "diesel_cost": Decimal("0"),
-                "refuel_count": 0,
-                "fuel_dates": [],
-                "fuel_stations": [],
-                "maintenance_cost": Decimal("0"),
-                "repair_count": 0,
-            },
-        )
+        return trucks.setdefault(name, {
+            "name": name or "غير محددة",
+            "diesel_liters": Decimal("0"),
+            "diesel_cost": Decimal("0"),
+            "refuel_count": 0,
+            "fuel_dates": [],
+            "fuel_stations": [],
+            "maintenance_cost": Decimal("0"),
+            "repair_count": 0,
+        })
 
     for truck in list_records(db_path, "trucks"):
         get_truck(truck.get("name"))
@@ -1291,19 +1133,16 @@ def get_external_driver_report(db_path, start="", end=""):
             "external_driver_paid": float(invoice.get("external_driver_paid", 0) or 0),
             "total_cost": float(total_cost),
         }
-        driver = drivers.setdefault(
-            name,
-            {
-                "name": name,
-                "invoice_count": 0,
-                "trips": Decimal("0"),
-                "driver_cost": Decimal("0"),
-                "security_checks": Decimal("0"),
-                "security_cost": Decimal("0"),
-                "total_cost": Decimal("0"),
-                "invoices": [],
-            },
-        )
+        driver = drivers.setdefault(name, {
+            "name": name,
+            "invoice_count": 0,
+            "trips": Decimal("0"),
+            "driver_cost": Decimal("0"),
+            "security_checks": Decimal("0"),
+            "security_cost": Decimal("0"),
+            "total_cost": Decimal("0"),
+            "invoices": [],
+        })
         driver["invoice_count"] += 1
         driver["trips"] += qty
         driver["driver_cost"] += driver_cost
@@ -1538,7 +1377,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(201, {"record": record})
         except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as error:
             return self.send_json(400, {"error": str(error) or "البيانات المرسلة غير صالحة."})
-        except (sqlite3.Error, RuntimeError, OSError):
+        except sqlite3.Error:
             return self.send_json(500, {"error": "تعذّر حفظ السجل في قاعدة البيانات."})
 
     def do_PUT(self):
@@ -1560,7 +1399,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"record": record})
         except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as error:
             return self.send_json(400, {"error": str(error) or "البيانات المرسلة غير صالحة."})
-        except (sqlite3.Error, RuntimeError, OSError):
+        except sqlite3.Error:
             return self.send_json(500, {"error": "تعذّر تحديث السجل في قاعدة البيانات."})
 
     def do_DELETE(self):
@@ -1574,7 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
             if not delete_record(DB_PATH, section, record_id):
                 return self.send_json(404, {"error": "لم يتم العثور على السجل."})
             return self.send_json(200, {"deleted": True})
-        except (ValueError, sqlite3.Error, RuntimeError, OSError) as error:
+        except (ValueError, sqlite3.Error) as error:
             status = 400 if isinstance(error, ValueError) else 500
             message = str(error) if isinstance(error, ValueError) else "تعذّر حذف السجل."
             return self.send_json(status, {"error": message})

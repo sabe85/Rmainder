@@ -243,7 +243,7 @@ async function renderInvoiceForm() {
             <label class="option-toggle field-wide"><input id="container-enabled" type="checkbox" name="container_enabled" value="yes" data-toggle-panel="container-panel"><span>النقلة حاوية (كونتينر)</span></label>
             <div class="conditional-panel field-wide form-grid" id="container-panel" hidden>
               ${formField("container", "رقم الحاوية (اختياري)", "text", { wide: true, placeholder: "MSCU1234567, TGHU7654321" })}
-              ${formField("container_size", "حجم الحاوية", "select", { values: ["20 قدم", "40 قدم"], required: true })}
+              ${formField("container_size", "حجم الحاوية", "select", { values: ["20 قدم", "40 قدم", "20X20"], required: true })}
               <p class="hint field-wide">إذا كان لديك أكثر من حاوية، افصل بين الأرقام بفاصلة.</p>
             </div>
             <label class="option-toggle field-wide"><input type="checkbox" name="external_driver_enabled" value="yes" data-toggle-panel="external-driver-panel"><span>تكليف سائق خارجي (موظف مؤقت)</span></label>
@@ -263,23 +263,22 @@ async function renderInvoiceForm() {
           <section><h3>تفاصيل الحساب</h3><div class="form-grid">
             ${formField("qty", "عدد النقلات", "number", { required: true, value: 1 })}
             ${formField("unit_price", "سعر النقلة (₪)", "number", { required: true, value: 0 })}
-            <label class="option-toggle field-wide"><input type="checkbox" name="shikof_enabled" value="yes" data-toggle-panel="shikof-panel"><span>شيكوف</span></label>
-            <div class="conditional-panel field-wide fee-panel" id="shikof-panel" hidden>
-              ${formField("shikof_price", "سعر الشيكوف (₪)", "number", { required: true })}
-            </div>
-            <label class="option-toggle field-wide"><input type="checkbox" name="rampa_enabled" value="yes" data-toggle-panel="rampa-panel"><span>رامبا</span></label>
-            <div class="conditional-panel field-wide fee-panel" id="rampa-panel" hidden>
-              ${formField("rampa_price", "سعر الرامبا (₪)", "number", { required: true })}
-            </div>
             ${formField("discount", "خصم (₪)", "number", { value: 0 })}
-            ${formField("paid", "المبلغ المدفوع الآن (₪)", "number", { value: 0 })}
-            ${formField("payment_method", "طريقة الدفع الآن", "select", { values: ["نقداً", "شيك"], value: "نقداً", empty: false })}
-            <div class="conditional-panel field-wide form-grid" id="invoice-check-panel" hidden>
-              ${formField("check_no", "رقم الشيك", "text", { required: true })}
-              ${formField("check_due_date", "تاريخ استحقاق الشيك", "date")}
-              ${formField("check_status", "حالة الشيك", "select", { values: ["معلق", "مصروف", "ملغي"], value: "معلق", empty: false })}
-              ${formField("check_note", "ملاحظات الشيك", "textarea", { wide: true })}
-              <p class="hint field-wide">سيُسجّل الشيك تلقائياً في قائمة الشيكات بقيمة المبلغ المدفوع.</p>
+            <label class="option-toggle field-wide"><input type="checkbox" name="payment_enabled" value="yes" data-toggle-panel="invoice-payment-panel"><span>تسجيل دفعة الآن</span></label>
+            <div class="conditional-panel field-wide form-grid" id="invoice-payment-panel" hidden>
+              ${formField("payment_method", "طريقة الدفع", "select", { values: ["نقداً", "شيك", "نقداً وشيك"], value: "نقداً", empty: false })}
+              ${formField("paid", "المبلغ المدفوع (₪)", "number", { value: 0 })}
+              <div class="conditional-panel field-wide form-grid" id="invoice-mixed-payment-panel" hidden>
+                ${formField("cash_paid", "المبلغ النقدي (₪)", "number", { value: 0 })}
+                ${formField("check_paid", "مبلغ الشيك (₪)", "number", { value: 0 })}
+              </div>
+              <div class="conditional-panel field-wide form-grid" id="invoice-check-panel" hidden>
+                ${formField("check_no", "رقم الشيك", "text", { required: true })}
+                ${formField("check_due_date", "تاريخ استحقاق الشيك", "date")}
+                ${formField("check_status", "حالة الشيك", "select", { values: ["معلق", "مصروف", "ملغي"], value: "معلق", empty: false })}
+                ${formField("check_note", "ملاحظات الشيك", "textarea", { wide: true })}
+                <p class="hint field-wide">سيُسجّل الشيك تلقائياً في قائمة الشيكات بقيمة مبلغ الشيك.</p>
+              </div>
             </div>
             ${formField("note", "ملاحظات", "textarea", { wide: true, placeholder: "أي تفاصيل إضافية عن الفاتورة…" })}
           </div></section>
@@ -289,8 +288,6 @@ async function renderInvoiceForm() {
       <aside class="card invoice-total"><h3>ملخص الفاتورة</h3>
         <div class="total-row"><span>عدد النقلات</span><strong id="calc-qty">1</strong></div>
         <div class="total-row"><span>أجرة النقل</span><strong id="calc-subtotal">0.00 ₪</strong></div>
-        <div class="total-row" id="calc-shikof-row" hidden><span>الشيكوف</span><strong id="calc-shikof">0.00 ₪</strong></div>
-        <div class="total-row" id="calc-rampa-row" hidden><span>الرامبا</span><strong id="calc-rampa">0.00 ₪</strong></div>
         <div class="total-row" id="calc-driver-row" hidden><span>أجرة السائق الخارجي</span><strong id="calc-driver">0.00 ₪</strong></div>
         <div class="total-row" id="calc-security-row" hidden><span id="calc-security-label">الفحوص الأمنية</span><strong id="calc-security">0.00 ₪</strong></div>
         <div class="total-row" id="calc-driver-paid-row" hidden><span>دفعة السائق الآن</span><strong id="calc-driver-paid">0.00 ₪</strong></div>
@@ -453,7 +450,17 @@ function customerReportMarkup(report) {
   const balanceAmount = Math.abs(report.outstanding);
   const invoiceRows = invoices.map(invoice => {
     const due = Math.max(0, Number(invoice.amount || 0) - Number(invoice.paid || 0));
-    return `<tr><td>${escapeHtml(invoice.invoice_no || `#${invoice.id}`)}</td><td>${formatDate(invoice.date)}</td><td>${escapeHtml(invoice.origin || "—")} ← ${escapeHtml(invoice.destination || "—")}</td><td>${amountCell(invoice.amount)}</td><td>${amountCell(invoice.paid)}</td><td><strong class="${due ? "text-red" : "money"}">${money(due)} ₪</strong></td></tr>`;
+    const securityEnabled = invoice.security_enabled === "yes";
+    const securityChecks = securityEnabled
+      ? quantity(Number(invoice.qty || 0) * Number(invoice.security_checks_per_trip || 0))
+      : "0";
+    const containerSize = invoice.container_enabled === "yes"
+      ? (invoice.container_size || "—")
+      : "—";
+    const containerNumber = invoice.container_enabled === "yes"
+      ? (invoice.container || "—")
+      : "—";
+    return `<tr><td>${escapeHtml(invoice.invoice_no || `#${invoice.id}`)}</td><td>${formatDate(invoice.date)}</td><td>${escapeHtml(invoice.origin || "—")} ← ${escapeHtml(invoice.destination || "—")}</td><td>${quantity(invoice.qty)}</td><td>${escapeHtml(containerSize)}</td><td>${securityEnabled ? "نعم" : "لا"}</td><td>${securityChecks}</td><td>${escapeHtml(containerNumber)}</td><td>${escapeHtml(invoice.note || "—")}</td><td>${amountCell(invoice.amount)}</td><td>${amountCell(invoice.paid)}</td><td><strong class="${due ? "text-red" : "money"}">${money(due)} ₪</strong></td></tr>`;
   });
   const paymentRows = payments.map(payment =>
     `<tr><td>${formatDate(payment.date)}</td><td>${escapeHtml(payment.invoice_no || "دفعة غير مرتبطة")}</td><td>${escapeHtml(payment.method || "—")}</td><td>${amountCell(payment.amount)}</td><td>${escapeHtml(payment.note || "—")}</td></tr>`
@@ -469,7 +476,7 @@ function customerReportMarkup(report) {
       ${statCard(balanceLabel, `${money(balanceAmount)} <small>₪</small>`, report.outstanding < 0 ? "✓" : "◷", report.outstanding < 0 ? "green" : "red", report.unapplied_payments ? `منها ${money(report.unapplied_payments)} ₪ دفعات غير مرتبطة` : "الرصيد حتى اليوم")}
       ${statCard("عدد الدفعات", payments.length, "↙", "accent", "دفعة مسجلة")}
     </div>
-    ${tableCard("فواتير الزبون", ["رقم الفاتورة", "التاريخ", "المسار", "الإجمالي", "المدفوع", "المتبقي"], invoiceRows, "لا توجد فواتير مسجلة لهذا الزبون.")}
+    ${tableCard("فواتير الزبون", ["رقم الفاتورة", "التاريخ", "المسار", "عدد النقلات", "حجم الحاوية", "الفحص الأمني", "عدد الفحوصات الأمنية", "رقم الحاوية", "ملاحظات", "الإجمالي", "المدفوع", "المتبقي"], invoiceRows, "لا توجد فواتير مسجلة لهذا الزبون.")}
     <div class="report-payments">${tableCard("الدفعات المستلمة", ["التاريخ", "رقم الفاتورة", "طريقة الدفع", "المبلغ", "ملاحظة"], paymentRows, "لا توجد دفعات مسجلة لهذا الزبون.")}</div>
   </section>`;
 }
@@ -768,8 +775,10 @@ function bindInvoiceCalculation() {
     const qty = Math.max(0, Number(form.elements.qty.value) || 0);
     const unit = Math.max(0, Number(form.elements.unit_price.value) || 0);
     const discount = Math.max(0, Number(form.elements.discount.value) || 0);
-    const shikof = form.elements.shikof_enabled.checked ? Math.max(0, Number(form.elements.shikof_price.value) || 0) : 0;
-    const rampa = form.elements.rampa_enabled.checked ? Math.max(0, Number(form.elements.rampa_price.value) || 0) : 0;
+    const paymentMethod = form.elements.namedItem("payment_method")?.value || "نقداً";
+    const paid = paymentMethod === "نقداً وشيك"
+      ? Math.max(0, Number(form.elements.cash_paid.value) || 0) + Math.max(0, Number(form.elements.check_paid.value) || 0)
+      : Math.max(0, Number(form.elements.paid?.value) || 0);
     const driverCost = form.elements.external_driver_enabled.checked
       ? qty * Math.max(0, Number(form.elements.external_driver_rate.value) || 0)
       : 0;
@@ -783,13 +792,9 @@ function bindInvoiceCalculation() {
       : 0;
     const driverBalance = Math.max(0, driverTotal - driverPaid);
     const subtotal = qty * unit;
-    const total = Math.max(0, subtotal + shikof + rampa + driverCost + securityCost - discount);
+    const total = Math.max(0, subtotal + driverCost + securityCost - discount);
     document.getElementById("calc-qty").textContent = qty;
     document.getElementById("calc-subtotal").textContent = `${money(subtotal)} ₪`;
-    document.getElementById("calc-shikof-row").hidden = !form.elements.shikof_enabled.checked;
-    document.getElementById("calc-shikof").textContent = `${money(shikof)} ₪`;
-    document.getElementById("calc-rampa-row").hidden = !form.elements.rampa_enabled.checked;
-    document.getElementById("calc-rampa").textContent = `${money(rampa)} ₪`;
     document.getElementById("calc-driver-row").hidden = !form.elements.external_driver_enabled.checked;
     document.getElementById("calc-driver").textContent = `${money(driverCost)} ₪`;
     document.getElementById("calc-security-row").hidden = !form.elements.security_enabled.checked;
@@ -822,15 +827,56 @@ function bindInvoiceConditionalFields() {
   });
   const paymentMethod = form.elements.namedItem("payment_method");
   const checkPanel = document.getElementById("invoice-check-panel");
+  const mixedPanel = document.getElementById("invoice-mixed-payment-panel");
+  const paidField = form.elements.namedItem("paid");
+  const cashField = form.elements.namedItem("cash_paid");
+  const checkField = form.elements.namedItem("check_paid");
+  const syncMixedTotal = () => {
+    const total = Math.max(0, Number(cashField.value) || 0) + Math.max(0, Number(checkField.value) || 0);
+    paidField.value = total.toFixed(2);
+  };
   const syncPaymentPanel = () => {
-    const isCheck = paymentMethod.value === "شيك";
-    checkPanel.hidden = !isCheck;
+    const paymentEnabled = form.elements.namedItem("payment_enabled")?.checked;
+    const paymentPanel = document.getElementById("invoice-payment-panel");
+    if (!paymentEnabled) {
+      paymentPanel.hidden = true;
+      paymentPanel.querySelectorAll("input, select, textarea").forEach(field => {
+        field.disabled = true;
+      });
+      return;
+    }
+    paymentPanel.hidden = false;
+    const mode = paymentMethod.value;
+    const isCheck = mode === "شيك";
+    const isMixed = mode === "نقداً وشيك";
+    checkPanel.hidden = !(isCheck || isMixed);
     checkPanel.querySelectorAll("input, select, textarea").forEach(field => {
-      field.disabled = !isCheck;
+      field.disabled = !(isCheck || isMixed);
     });
+    mixedPanel.hidden = !isMixed;
+    mixedPanel.querySelectorAll("input, select, textarea").forEach(field => {
+      field.disabled = !isMixed;
+    });
+    paidField.closest(".field").hidden = isMixed;
+    paidField.readOnly = false;
+    paidField.disabled = isMixed;
+    if (isMixed) syncMixedTotal();
     form.dispatchEvent(new Event("input", { bubbles: true }));
   };
   paymentMethod.addEventListener("change", syncPaymentPanel);
+  cashField.addEventListener("input", () => {
+    if (paymentMethod.value === "نقداً وشيك") {
+      syncMixedTotal();
+      form.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  checkField.addEventListener("input", () => {
+    if (paymentMethod.value === "نقداً وشيك") {
+      syncMixedTotal();
+      form.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  form.elements.namedItem("payment_enabled").addEventListener("change", syncPaymentPanel);
   syncPaymentPanel();
 }
 function addCancelEdit(form) {
@@ -857,6 +903,15 @@ async function bindInvoiceEdit() {
       if (field.type === "checkbox") field.checked = value === "yes" || value === true;
       else field.value = value;
     }
+  }
+  const paymentEnabled = form.elements.namedItem("payment_enabled");
+  if (record.payment_enabled === "yes" || Number(record.paid || 0) > 0) {
+    paymentEnabled.checked = true;
+  }
+  if (record.payment_method === "نقداً وشيك") {
+    form.elements.namedItem("payment_method").value = "نقداً وشيك";
+    form.elements.namedItem("cash_paid").value = record.cash_paid ?? 0;
+    form.elements.namedItem("check_paid").value = record.check_paid ?? 0;
   }
   form.dataset.editId = record.id;
   form.querySelector('[type="submit"]').textContent = "حفظ التعديلات";

@@ -270,7 +270,7 @@ class RecordTests(unittest.TestCase):
             )
         self.assertEqual(app.get_record(self.db_path, "invoices", invoice["id"])["paid"], 50)
 
-    def test_container_and_optional_fees_are_saved_and_included_in_invoice_total(self):
+    def test_container_is_saved_and_optional_fees_are_not_included_in_invoice_total(self):
         record = app.create_record(
             self.db_path,
             "invoices",
@@ -283,15 +283,47 @@ class RecordTests(unittest.TestCase):
                 "container_enabled": "yes",
                 "container": "MSCU1234567, TGHU7654321",
                 "container_size": "40 قدم",
-                "shikof_enabled": "yes",
-                "shikof_price": 50,
-                "rampa_enabled": "yes",
-                "rampa_price": 30,
             },
         )
-        self.assertEqual(record["amount"], 260)
+        self.assertEqual(record["amount"], 180)
         self.assertEqual(record["container_size"], "40 قدم")
         self.assertEqual(record["container"], "MSCU1234567, TGHU7654321")
+
+    def test_20x20_container_size_is_supported(self):
+        record = app.create_record(
+            self.db_path,
+            "invoices",
+            {
+                "customer": "زبون حجمي",
+                "qty": 1,
+                "unit_price": 100,
+                "container_enabled": "yes",
+                "container_size": "20X20",
+            },
+        )
+        self.assertEqual(record["container_size"], "20X20")
+
+    def test_invoice_supports_cash_and_check_payment(self):
+        invoice = app.create_record(
+            self.db_path,
+            "invoices",
+            {
+                "invoice_no": "MIXED-PAYMENT-1",
+                "customer": "زبون الدفع المختلط",
+                "qty": 1,
+                "unit_price": 1000,
+                "payment_enabled": "yes",
+                "payment_method": "نقداً وشيك",
+                "cash_paid": 400,
+                "check_paid": 600,
+                "check_no": "MIXED-CHECK-1",
+            },
+        )
+        self.assertEqual(invoice["paid"], 1000)
+        self.assertEqual(invoice["cash_paid"], 400)
+        self.assertEqual(invoice["check_paid"], 600)
+        cheque = app.list_records(self.db_path, "checks")[0]
+        self.assertEqual(cheque["amount"], 600)
 
     def test_external_driver_and_security_costs_are_per_trip_and_reported(self):
         record = app.create_record(
@@ -506,19 +538,6 @@ class RecordTests(unittest.TestCase):
                     "qty": 1,
                     "unit_price": 100,
                     "external_driver_paid": 10,
-                },
-            )
-
-    def test_selected_invoice_fee_requires_a_price(self):
-        with self.assertRaisesRegex(ValueError, "سعر الشيكوف"):
-            app.create_record(
-                self.db_path,
-                "invoices",
-                {
-                    "customer": "زبون",
-                    "qty": 1,
-                    "unit_price": 100,
-                    "shikof_enabled": "yes",
                 },
             )
 
@@ -852,6 +871,40 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(report["outstanding"], 650)
         self.assertEqual(report["unapplied_payments"], 50)
         self.assertEqual(report["invoices"][0]["paid"], 300)
+
+    def test_customer_report_invoice_preserves_trip_container_security_and_note_details(self):
+        app.create_record(
+            self.db_path,
+            "customers",
+            {"name": "زبون تفاصيل الفاتورة"},
+        )
+        app.create_record(
+            self.db_path,
+            "invoices",
+            {
+                "invoice_no": "DETAIL-100",
+                "customer": "زبون تفاصيل الفاتورة",
+                "qty": 3,
+                "unit_price": 500,
+                "container_enabled": "yes",
+                "container": "MSCU1234567",
+                "container_size": "40 قدم",
+                "security_enabled": "yes",
+                "security_checks_per_trip": 2,
+                "security_rate": 10,
+                "note": "ملاحظة اختبار",
+            },
+        )
+
+        report = app.get_customer_report(self.db_path, "زبون تفاصيل الفاتورة")
+        invoice = report["invoices"][0]
+        self.assertEqual(invoice["qty"], 3)
+        self.assertEqual(invoice["container_size"], "40 قدم")
+        self.assertEqual(invoice["container"], "MSCU1234567")
+        self.assertEqual(invoice["security_enabled"], "yes")
+        self.assertEqual(invoice["security_checks_per_trip"], 2)
+        self.assertEqual(invoice["qty"] * invoice["security_checks_per_trip"], 6)
+        self.assertEqual(invoice["note"], "ملاحظة اختبار")
 
 
 if __name__ == "__main__":
